@@ -33,7 +33,19 @@ const worker: ExportedHandler<WorkerEnv, ChannelDispatchJob> = {
       return;
     }
 
-    await handleRssCron(env);
+    // Avoid running a second overlapping token refresh at the 06:00 UTC daily cron slot
+    const scheduledDate = new Date(controller.scheduledTime);
+    const isDailyRefreshSlot =
+      scheduledDate.getUTCHours() === 6 && scheduledDate.getUTCMinutes() === 0;
+
+    const tasks: Promise<unknown>[] = [handleRssCron(env)];
+    if (isDailyRefreshSlot) {
+      logger.info('Skipping 30-minute token refresh during 06:00 UTC daily refresh slot');
+    } else {
+      tasks.push(handleTokenRefreshCron(env, { horizonMs: 2 * 60 * 60 * 1000 }));
+    }
+
+    await Promise.allSettled(tasks);
   },
 
   async queue(batch: MessageBatch<ChannelDispatchJob>, env: WorkerEnv): Promise<void> {

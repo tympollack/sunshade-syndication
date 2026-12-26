@@ -6,7 +6,14 @@ import { LinkedInAdapter } from '../adapters/linkedin.js';
 import { XTwitterAdapter } from '../adapters/xTwitter.js';
 import { MetaGraphAdapter } from '../adapters/metaGraph.js';
 import { logger } from '../lib/logger.js';
-import { getSyndicationDbClient } from '../lib/supabase.js';
+import {
+  getChannelConnectionById,
+  getChannelDispatch,
+  getSyndicationDbClient,
+  syncPublicationPostStatus,
+  updateChannelDispatch,
+  type SyndicationDbClient,
+} from '../lib/supabase.js';
 
 export interface QueueMessageHandle<T = ChannelDispatchJob> {
   readonly id?: string;
@@ -36,13 +43,85 @@ export function createDefaultAdapters(): AdapterRegistry {
 
 export interface ProcessDispatchDeps {
   adapters?: AdapterRegistry;
+  db?: SyndicationDbClient;
+  now?: () => number;
+  allowMockMode?: boolean;
+  resolveCredentials?: (job: ChannelDispatchJob) => Promise<Record<string, unknown> | null>;
   onChannelAuthFailure?: (job: ChannelDispatchJob, result: DispatchResult) => Promise<void>;
+}
+
+async function resolveJobCredentials(
+  job: ChannelDispatchJob,
+  deps: ProcessDispatchDeps,
+): Promise<{ credentials: Record<string, unknown> | null; error?: string; statusCode?: number }> {
+  if (deps.resolveCredentials) {
+    const resolved = await deps.resolveCredentials(job);
+    if (!resolved || Object.keys(resolved).length === 0) {
+      return {
+        credentials: null,
+        error: `No credentials available for ${job.platform} connection ${job.channel_connection_id}`,
+      };
+    }
+    return { credentials: resolved };
+  }
+
+  if (!deps.db) {
+    return { credentials: null };
+  }
+
+  const connection = await getChannelConnectionById(
+    deps.db,
+    job.tenant_id,
+    job.channel_connection_id,
+  );
+
+  if (!connection) {
+    return {
+      credentials: null,
+      error: `Channel connection ${job.channel_connection_id} not found for tenant ${job.tenant_id}`,
+    };
+  }
+
+  if (connection.status !== 'active') {
+    return {
+      credentials: null,
+      error: `Channel connection ${job.channel_connection_id} is not active (status: ${connection.status})`,
+    };
+  }
+
+  const rawCreds = connection.encrypted_credentials ?? {};
+  if (Object.keys(rawCreds).length === 0) {
+    return {
+      credentials: null,
+      error: `Channel connection ${job.channel_connection_id} (${job.platform}) has no stored credentials`,
+    };
+  }
+
+  const credentials: Record<string, unknown> = { ...rawCreds };
+  if (connection.account_handle && credentials['accountHandle'] === undefined) {
+    credentials['accountHandle'] = connection.account_handle;
+  }
+  if (connection.account_urn && credentials['accountUrn'] === undefined) {
+    credentials['accountUrn'] = connection.account_urn;
+  }
+  if (
+    job.platform === 'bluesky' &&
+    credentials['did'] === undefined &&
+    typeof connection.account_urn === 'string' &&
+    connection.account_urn.startsWith('did:')
+  ) {
+    credentials['did'] = connection.account_urn;
+  }
+
+  return { credentials };
 }
 
 /**
  * Processes a batch of per-channel dispatch messages with strict fault isolation.
  * A retryable failure (e.g. HTTP 429 on LinkedIn) invokes `message.retry()` ONLY for that
  * message, while independent channels (e.g. Bluesky, X) call `message.ack()` and are never duplicated.
+ * Honoring `scheduled_for` timestamps defers execution without cross-posting early,
+ * and checking atomic states in `channel_dispatches` prevents duplicate cross-posting on retry.
  */
 export async function processDispatchBatch(
   messages: ReadonlyArray<QueueMessageHandle<ChannelDispatchJob>>,
@@ -53,6 +132,139 @@ export async function processDispatchBatch(
 
   for (const message of messages) {
     const job = message.body;
+
+    // 1. Scheduled Cadence Guard: honor scheduled_for timestamps
+    if (job.scheduled_for) {
+      const scheduledTime = new Date(job.scheduled_for).getTime();
+      const currentTime = deps.now ? deps.now() : Date.now();
+      if (Number.isNaN(scheduledTime)) {
+        logger.warn('Invalid scheduled_for timestamp; proceeding with immediate dispatch', {
+          dispatchId: job.dispatch_id,
+          scheduledFor: job.scheduled_for,
+        });
+      } else if (scheduledTime > currentTime) {
+        const delaySeconds = Math.max(1, Math.min(900, Math.ceil((scheduledTime - currentTime) / 1000)));
+        logger.info('Channel dispatch scheduled for future; delaying message in queue', {
+          dispatchId: job.dispatch_id,
+          postId: job.post_id,
+          platform: job.platform,
+          scheduledFor: job.scheduled_for,
+          delaySeconds,
+        });
+        message.retry({ delaySeconds });
+        outcomes.push({
+          dispatchId: job.dispatch_id,
+          platform: job.platform,
+          channelConnectionId: job.channel_connection_id,
+          action: 'retried',
+          result: {
+            success: false,
+            retryable: true,
+            error: `Scheduled for future execution at ${job.scheduled_for}`,
+          },
+        });
+        continue;
+      }
+    }
+
+    // 2. Atomic per-channel idempotency check in channel_dispatches
+    let existing: { status: string; platform_post_id?: string | null; platform_url?: string | null; attempt?: number } | null = null;
+
+    if (deps.db) {
+      try {
+        existing = await getChannelDispatch(deps.db, {
+          dispatchId: job.dispatch_id,
+          tenantId: job.tenant_id,
+          idempotencyKey: job.idempotency_key,
+        });
+      } catch (err) {
+        const errorMsg = err instanceof Error ? err.message : String(err);
+        logger.warn('Failed to verify existing dispatch state; retrying instead of risking duplicate broadcast', {
+          dispatchId: job.dispatch_id,
+          error: errorMsg,
+        });
+        message.retry({ delaySeconds: 15 });
+        outcomes.push({
+          dispatchId: job.dispatch_id,
+          platform: job.platform,
+          channelConnectionId: job.channel_connection_id,
+          action: 'retried',
+          result: {
+            success: false,
+            retryable: true,
+            error: `Failed to verify dispatch state: ${errorMsg}`,
+          },
+        });
+        continue;
+      }
+
+      if (!existing) {
+        logger.warn('Channel dispatch row does not exist yet; retrying message instead of acking', {
+          dispatchId: job.dispatch_id,
+          postId: job.post_id,
+          idempotencyKey: job.idempotency_key,
+        });
+        message.retry({ delaySeconds: 5 });
+        outcomes.push({
+          dispatchId: job.dispatch_id,
+          platform: job.platform,
+          channelConnectionId: job.channel_connection_id,
+          action: 'retried',
+          result: {
+            success: false,
+            retryable: true,
+            error: 'Channel dispatch row not yet visible',
+          },
+        });
+        continue;
+      }
+
+      if (existing.status === 'published') {
+        logger.info('Channel dispatch already published; skipping duplicate broadcast and acking', {
+          dispatchId: job.dispatch_id,
+          postId: job.post_id,
+          platform: job.platform,
+          platformPostId: existing.platform_post_id,
+        });
+        message.ack();
+        outcomes.push({
+          dispatchId: job.dispatch_id,
+          platform: job.platform,
+          channelConnectionId: job.channel_connection_id,
+          action: 'acked',
+          result: {
+            success: true,
+            retryable: false,
+            platformPostId: existing.platform_post_id ?? undefined,
+            platformUrl: existing.platform_url ?? undefined,
+          },
+        });
+        continue;
+      }
+
+      if (existing.status === 'skipped') {
+        logger.info('Channel dispatch marked skipped; acking without broadcast', {
+          dispatchId: job.dispatch_id,
+          postId: job.post_id,
+          platform: job.platform,
+        });
+        message.ack();
+        outcomes.push({
+          dispatchId: job.dispatch_id,
+          platform: job.platform,
+          channelConnectionId: job.channel_connection_id,
+          action: 'acked',
+          result: {
+            success: false,
+            retryable: false,
+            error: 'Channel dispatch skipped',
+          },
+        });
+        continue;
+      }
+    }
+
+    const currentAttempt = Math.max(job.attempt, existing?.attempt ?? 1);
     const adapter = adapters[job.platform];
 
     if (!adapter) {
@@ -60,6 +272,41 @@ export async function processDispatchBatch(
         dispatchId: job.dispatch_id,
         platform: job.platform,
       });
+
+      if (deps.db) {
+        try {
+          const updated = await updateChannelDispatch(deps.db, {
+            dispatchId: job.dispatch_id,
+            tenantId: job.tenant_id,
+            idempotencyKey: job.idempotency_key,
+            status: 'failed',
+            attempt: currentAttempt,
+            errorMessage: `Unsupported platform: ${job.platform}`,
+          });
+          if (!updated) {
+            message.retry({ delaySeconds: 5 });
+            outcomes.push({
+              dispatchId: job.dispatch_id,
+              platform: job.platform,
+              channelConnectionId: job.channel_connection_id,
+              action: 'retried',
+              result: {
+                success: false,
+                retryable: true,
+                error: 'Channel dispatch row missing while recording unsupported platform',
+              },
+            });
+            continue;
+          }
+          await syncPublicationPostStatus(deps.db, job.post_id, job.tenant_id);
+        } catch (dbErr) {
+          logger.error('Failed to update channel dispatch status in DB for missing adapter', {
+            dispatchId: job.dispatch_id,
+            error: dbErr instanceof Error ? dbErr.message : String(dbErr),
+          });
+        }
+      }
+
       message.ack();
       outcomes.push({
         dispatchId: job.dispatch_id,
@@ -75,6 +322,96 @@ export async function processDispatchBatch(
       continue;
     }
 
+    // 3. Resolve per-tenant, per-channel credentials before dispatch
+    let credentials: Record<string, unknown> | undefined;
+    if (deps.resolveCredentials || (deps.db && !deps.allowMockMode)) {
+      let resolved: { credentials: Record<string, unknown> | null; error?: string };
+      try {
+        resolved = await resolveJobCredentials(job, deps);
+      } catch (credErr) {
+        const errorMsg = credErr instanceof Error ? credErr.message : String(credErr);
+        logger.error('Transient failure loading channel credentials; retrying', {
+          dispatchId: job.dispatch_id,
+          channelConnectionId: job.channel_connection_id,
+          error: errorMsg,
+        });
+        message.retry({ delaySeconds: 15 });
+        outcomes.push({
+          dispatchId: job.dispatch_id,
+          platform: job.platform,
+          channelConnectionId: job.channel_connection_id,
+          action: 'retried',
+          result: {
+            success: false,
+            retryable: true,
+            error: `Failed to load channel credentials: ${errorMsg}`,
+          },
+        });
+        continue;
+      }
+
+      if (!resolved.credentials) {
+        const credError = resolved.error ?? `Missing credentials for ${job.platform} connection ${job.channel_connection_id}`;
+        logger.error('Unavailable channel credentials; marking dispatch failed instead of simulating publish', {
+          dispatchId: job.dispatch_id,
+          postId: job.post_id,
+          platform: job.platform,
+          channelConnectionId: job.channel_connection_id,
+          error: credError,
+        });
+
+        if (deps.db) {
+          try {
+            const updated = await updateChannelDispatch(deps.db, {
+              dispatchId: job.dispatch_id,
+              tenantId: job.tenant_id,
+              idempotencyKey: job.idempotency_key,
+              status: 'failed',
+              attempt: currentAttempt,
+              errorMessage: credError,
+            });
+            if (!updated) {
+              message.retry({ delaySeconds: 5 });
+              outcomes.push({
+                dispatchId: job.dispatch_id,
+                platform: job.platform,
+                channelConnectionId: job.channel_connection_id,
+                action: 'retried',
+                result: {
+                  success: false,
+                  retryable: true,
+                  error: 'Channel dispatch row missing while recording credential failure',
+                },
+              });
+              continue;
+            }
+            await syncPublicationPostStatus(deps.db, job.post_id, job.tenant_id);
+          } catch (dbErr) {
+            logger.error('Failed to record credential failure in channel_dispatches', {
+              dispatchId: job.dispatch_id,
+              error: dbErr instanceof Error ? dbErr.message : String(dbErr),
+            });
+          }
+        }
+
+        message.ack();
+        outcomes.push({
+          dispatchId: job.dispatch_id,
+          platform: job.platform,
+          channelConnectionId: job.channel_connection_id,
+          action: 'failed',
+          result: {
+            success: false,
+            retryable: false,
+            error: credError,
+          },
+        });
+        continue;
+      }
+
+      credentials = resolved.credentials;
+    }
+
     const result = await adapter.dispatch({
       tenantId: job.tenant_id,
       postId: job.post_id,
@@ -84,9 +421,51 @@ export async function processDispatchBatch(
       linkUrl: job.payload.linkUrl,
       mediaUrls: job.payload.mediaUrls,
       threadChunks: job.payload.threadChunks,
+      credentials,
+      allowMock: deps.allowMockMode,
     });
 
     if (result.success) {
+      if (deps.db) {
+        try {
+          const updated = await updateChannelDispatch(deps.db, {
+            dispatchId: job.dispatch_id,
+            tenantId: job.tenant_id,
+            idempotencyKey: job.idempotency_key,
+            status: 'published',
+            platformPostId: result.platformPostId,
+            platformUrl: result.platformUrl,
+            dispatchedAt: new Date(deps.now ? deps.now() : Date.now()).toISOString(),
+            attempt: currentAttempt,
+          });
+          if (!updated) {
+            logger.error('Dispatch succeeded but no channel_dispatches row was updated; retrying', {
+              dispatchId: job.dispatch_id,
+              idempotencyKey: job.idempotency_key,
+            });
+            message.retry({ delaySeconds: 5 });
+            outcomes.push({
+              dispatchId: job.dispatch_id,
+              platform: job.platform,
+              channelConnectionId: job.channel_connection_id,
+              action: 'retried',
+              result: {
+                success: false,
+                retryable: true,
+                error: 'Channel dispatch row missing while recording success',
+              },
+            });
+            continue;
+          }
+          await syncPublicationPostStatus(deps.db, job.post_id, job.tenant_id);
+        } catch (dbErr) {
+          logger.error('Failed to update channel_dispatches on success', {
+            dispatchId: job.dispatch_id,
+            error: dbErr instanceof Error ? dbErr.message : String(dbErr),
+          });
+        }
+      }
+
       message.ack();
       logger.info('Channel dispatch succeeded', {
         dispatchId: job.dispatch_id,
@@ -105,7 +484,26 @@ export async function processDispatchBatch(
     }
 
     if (result.retryable) {
-      const backoffSeconds = Math.min(300, 15 * 2 ** Math.max(0, job.attempt - 1));
+      const backoffSeconds = Math.min(300, 15 * 2 ** Math.max(0, currentAttempt - 1));
+
+      if (deps.db) {
+        try {
+          await updateChannelDispatch(deps.db, {
+            dispatchId: job.dispatch_id,
+            tenantId: job.tenant_id,
+            idempotencyKey: job.idempotency_key,
+            status: 'retrying',
+            attempt: currentAttempt + 1,
+            errorMessage: result.error,
+          });
+        } catch (dbErr) {
+          logger.error('Failed to update channel_dispatches on retryable error', {
+            dispatchId: job.dispatch_id,
+            error: dbErr instanceof Error ? dbErr.message : String(dbErr),
+          });
+        }
+      }
+
       message.retry({ delaySeconds: backoffSeconds });
       logger.warn('Channel dispatch hit retryable error; retrying single channel only', {
         dispatchId: job.dispatch_id,
@@ -125,6 +523,40 @@ export async function processDispatchBatch(
     }
 
     // Non-retryable failure (e.g. 401 unauthorized / 400 validation error)
+    if (deps.db) {
+      try {
+        const updated = await updateChannelDispatch(deps.db, {
+          dispatchId: job.dispatch_id,
+          tenantId: job.tenant_id,
+          idempotencyKey: job.idempotency_key,
+          status: 'failed',
+          attempt: currentAttempt,
+          errorMessage: result.error,
+        });
+        if (!updated) {
+          message.retry({ delaySeconds: 5 });
+          outcomes.push({
+            dispatchId: job.dispatch_id,
+            platform: job.platform,
+            channelConnectionId: job.channel_connection_id,
+            action: 'retried',
+            result: {
+              success: false,
+              retryable: true,
+              error: 'Channel dispatch row missing while recording permanent failure',
+            },
+          });
+          continue;
+        }
+        await syncPublicationPostStatus(deps.db, job.post_id, job.tenant_id);
+      } catch (dbErr) {
+        logger.error('Failed to update channel_dispatches on permanent failure', {
+          dispatchId: job.dispatch_id,
+          error: dbErr instanceof Error ? dbErr.message : String(dbErr),
+        });
+      }
+    }
+
     if (result.statusCode === 401 && deps.onChannelAuthFailure) {
       await deps.onChannelAuthFailure(job, result);
     }
@@ -156,10 +588,14 @@ export async function handleQueueBatch(
   batch: MessageBatch<ChannelDispatchJob>,
   env: WorkerEnv,
 ): Promise<DispatchOutcome[]> {
+  const db = env.SUPABASE_URL && env.SUPABASE_SERVICE_ROLE_KEY
+    ? getSyndicationDbClient(env)
+    : undefined;
+
   return processDispatchBatch(batch.messages, {
+    db,
     onChannelAuthFailure: async (job) => {
-      if (!env.SUPABASE_URL || !env.SUPABASE_SERVICE_ROLE_KEY) return;
-      const db = getSyndicationDbClient(env);
+      if (!db) return;
       const { error } = await db
         .from('channel_connections')
         .update({ status: 'expired' })

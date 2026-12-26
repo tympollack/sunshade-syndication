@@ -9,7 +9,13 @@ export interface DispatchRequest {
   linkUrl?: string;
   mediaUrls?: string[];
   threadChunks?: string[];
+  scheduledAt?: string | null;
   credentials?: Record<string, unknown>;
+  /**
+   * Explicitly opt into simulated/stub mode when credentials are omitted (tests/dev only).
+   * Production dispatches leave this false/undefined so missing credentials fail closed.
+   */
+  allowMock?: boolean;
 }
 
 export interface DispatchResult {

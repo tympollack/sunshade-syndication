@@ -9,13 +9,17 @@
   ],
   "scripts": {
     "dev": "npm --workspace=apps/syndication-worker run dev",
+    "prebuild": "npm --workspace=packages/syndication-core run build",
     "build": "npm --workspaces run build",
+    "pretypecheck": "npm --workspace=packages/syndication-core run build",
     "typecheck": "npm --workspaces run typecheck",
+    "pretest": "npm --workspace=packages/syndication-core run build",
     "test": "vitest run",
     "test:unit": "vitest run",
     "test:watch": "vitest",
     "test:db": "vitest run --config vitest.integration.config.ts",
     "test:all": "npm run test:unit && npm run test:db",
+    "cf:provision": "node scripts/provision-cloudflare.mjs",
     "seed:mock": "tsx scripts/seed-mock.ts"
   },
   "devDependencies": {

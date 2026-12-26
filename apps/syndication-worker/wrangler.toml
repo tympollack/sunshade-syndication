@@ -39,6 +39,16 @@ SERVICE_NAME = "sunshade-syndication"
 LINKS_API_URL = "https://links-stag.sunshade.icu"
 BUILD_TIME = "2026-11-12T00:00:00Z"
 
+[[env.staging.queues.producers]]
+binding = "SYNDICATION_QUEUE"
+queue = "syndication-dispatch-queue-stag"
+
+[[env.staging.queues.consumers]]
+queue = "syndication-dispatch-queue-stag"
+max_batch_size = 10
+max_batch_timeout = 5
+max_retries = 5
+
 # Production Environment
 [env.production]
 name = "sunshade-syndication-worker"
@@ -51,10 +61,16 @@ SERVICE_NAME = "sunshade-syndication"
 LINKS_API_URL = "https://links.sunshade.icu"
 BUILD_TIME = "2026-11-12T00:00:00Z"
 
+[[env.production.queues.producers]]
+binding = "SYNDICATION_QUEUE"
+queue = "syndication-dispatch-queue-prod"
+
+[[env.production.queues.consumers]]
+queue = "syndication-dispatch-queue-prod"
+max_batch_size = 10
+max_batch_timeout = 5
+max_retries = 5
+
 # [[env.staging.kv_namespaces]]
 # binding = "SYNDICATION_KV"
 # id = "REPLACE_WITH_STAG_KV_NAMESPACE_ID"
-
-# [[env.staging.queues.producers]]
-# binding = "SYNDICATION_QUEUE"
-# queue = "syndication-dispatch-queue-stag"

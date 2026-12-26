@@ -70,6 +70,28 @@ jobs:
             echo "No separate staging Supabase credentials found; using shared credentials."
           fi
 
+      - name: Validate Required Worker Secrets
+        if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/staging' || github.ref == 'refs/heads/main')
+        env:
+          SUPABASE_URL: ${{ github.ref == 'refs/heads/staging' && (secrets.STAGING_SUPABASE_URL != '' && secrets.STAGING_SUPABASE_URL || secrets.SUPABASE_URL) || secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ github.ref == 'refs/heads/staging' && (secrets.STAGING_SUPABASE_SERVICE_ROLE_KEY != '' && secrets.STAGING_SUPABASE_SERVICE_ROLE_KEY || secrets.SUPABASE_SERVICE_ROLE_KEY) || secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          TRACKER_WEBHOOK_SECRET: ${{ github.ref == 'refs/heads/staging' && (secrets.STAGING_TRACKER_WEBHOOK_SECRET || secrets.TRACKER_WEBHOOK_SECRET) || secrets.TRACKER_WEBHOOK_SECRET }}
+          INTERNAL_HEALTH_TOKEN: ${{ secrets.INTERNAL_HEALTH_TOKEN }}
+          MASTER_API_KEY: ${{ secrets.MASTER_API_KEY }}
+          SUNSHADE_MASTER_API_KEY: ${{ secrets.MASTER_API_KEY }}
+        run: |
+          MISSING=()
+          for VAR_NAME in SUPABASE_URL SUPABASE_SERVICE_ROLE_KEY TRACKER_WEBHOOK_SECRET INTERNAL_HEALTH_TOKEN MASTER_API_KEY SUNSHADE_MASTER_API_KEY; do
+            if [ -z "${!VAR_NAME}" ]; then
+              MISSING+=("$VAR_NAME")
+            fi
+          done
+          if [ "${#MISSING[@]}" -ne 0 ]; then
+            echo "::error::Missing required worker secret(s): ${MISSING[*]}"
+            exit 1
+          fi
+          echo "All required worker secrets are configured."
+
       - name: Deploy Staging Worker (publish-stag.sunshade.icu)
         if: github.event_name != 'pull_request' && github.ref == 'refs/heads/staging'
         uses: cloudflare/wrangler-action@v3
@@ -107,7 +129,7 @@ jobs:
               INTERNAL_HEALTH_TOKEN: $INTERNAL_HEALTH_TOKEN,
               MASTER_API_KEY: $MASTER_API_KEY,
               SUNSHADE_MASTER_API_KEY: $SUNSHADE_MASTER_API_KEY
-            } | with_entries(select(.value != ""))' | npx --no-install wrangler secret bulk --env staging
+            }' | npx --no-install wrangler secret bulk --env staging
 
       - name: Deploy Production Worker (publish.sunshade.icu)
         if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
@@ -146,7 +168,7 @@ jobs:
               INTERNAL_HEALTH_TOKEN: $INTERNAL_HEALTH_TOKEN,
               MASTER_API_KEY: $MASTER_API_KEY,
               SUNSHADE_MASTER_API_KEY: $SUNSHADE_MASTER_API_KEY
-            } | with_entries(select(.value != ""))' | npx --no-install wrangler secret bulk --env production
+            }' | npx --no-install wrangler secret bulk --env production
 
       - name: Post-Deploy Health Check (/api/health)
         if: github.event_name != 'pull_request'

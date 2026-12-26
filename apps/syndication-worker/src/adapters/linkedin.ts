@@ -33,15 +33,23 @@ export class LinkedInAdapter implements SocialAdapter {
   ): Promise<DispatchResult> {
     const fetchFn = overrideOptions?.fetchFn ?? this.fetchFn;
 
-    // 1. Stub / Mock mode when no credentials provided
+    // 1. Missing credentials: only simulate when mock mode is explicitly enabled
     if (!request.credentials || !request.credentials['accessToken']) {
-      const mockId = `urn:li:share:stub-${Date.now().toString(36)}`;
+      if (request.allowMock) {
+        const mockId = `urn:li:share:stub-${Date.now().toString(36)}`;
+        return {
+          success: true,
+          platformPostId: mockId,
+          platformUrl: `https://www.linkedin.com/feed/update/${mockId}`,
+          statusCode: 200,
+          retryable: false,
+        };
+      }
+
       return {
-        success: true,
-        platformPostId: mockId,
-        platformUrl: `https://www.linkedin.com/feed/update/${mockId}`,
-        statusCode: 200,
+        success: false,
         retryable: false,
+        error: 'Missing LinkedIn accessToken credential.',
       };
     }
 
@@ -54,6 +62,14 @@ export class LinkedInAdapter implements SocialAdapter {
           request.credentials['personUrn'] ??
           '',
       ).trim();
+
+      if (!rawAuthorUrn && !request.allowMock) {
+        return {
+          success: false,
+          retryable: false,
+          error: 'Missing LinkedIn author URN (authorUrn/accountUrn/organizationUrn/personUrn).',
+        };
+      }
 
       const authorUrn = rawAuthorUrn || 'urn:li:person:mock-person-urn';
 

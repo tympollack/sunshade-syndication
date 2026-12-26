@@ -86,6 +86,19 @@ describe('rssPollerWorker', () => {
       expect(items).toHaveLength(0);
     });
 
+    it('strips HTML heading tags (h1-h6) from Substack descriptions while preserving comparisons', () => {
+      const xml = `<rss><channel><item>
+        <title>Heading Cleanup</title>
+        <link>https://sunshade.substack.com/p/heading-cleanup</link>
+        <guid>guid-heading-1</guid>
+        <description>&lt;h2 class="sub"&gt;Overview&lt;/h2&gt;&lt;p&gt;Latency &amp;lt; 10ms for &lt;T&gt;&lt;/p&gt;</description>
+      </item></channel></rss>`;
+
+      const items = parseRssFeedXml(xml);
+      expect(items).toHaveLength(1);
+      expect(items[0]!.description).toBe('Overview Latency < 10ms for <T>');
+    });
+
     it('preserves escaped comparison operators and generic types without deleting text', () => {
       const xml = `<rss><channel><item>
         <title>&lt;T&gt;</title>
@@ -215,6 +228,11 @@ describe('rssPollerWorker', () => {
 
           if (table === 'channel_dispatches') {
             return {
+              select: () => ({
+                eq: () => ({
+                  eq: async () => ({ data: [], error: null }),
+                }),
+              }),
               insert: async (rows: any) => ({
                 data: rows,
                 error: null,
@@ -349,6 +367,11 @@ describe('rssPollerWorker', () => {
           }
           if (table === 'channel_dispatches') {
             return {
+              select: () => ({
+                eq: () => ({
+                  eq: async () => ({ data: [], error: null }),
+                }),
+              }),
               insert: async (rows: any) => ({
                 data: rows,
                 error: null,
@@ -483,6 +506,11 @@ describe('rssPollerWorker', () => {
 
           if (table === 'channel_dispatches') {
             return {
+              select: () => ({
+                eq: () => ({
+                  eq: async () => ({ data: [], error: null }),
+                }),
+              }),
               insert: async (rows: any) => ({
                 data: rows,
                 error: null,
@@ -538,6 +566,226 @@ describe('rssPollerWorker', () => {
       expect(enqueuedBatches[0][0].body.post_id).toBe('recovered-post-id');
       expect(insertedFeedHistory).toHaveLength(1);
       expect(insertedFeedHistory[0].publication_post_id).toBe('recovered-post-id');
+    });
+
+    it('skips resubmitting existing dispatches during recovery and still records feed_history', async () => {
+      const insertedDispatches: any[] = [];
+      const insertedFeedHistory: any[] = [];
+      const enqueuedBatches: any[] = [];
+
+      const mockDb = {
+        from: (table: string) => {
+          if (table === 'feed_history') {
+            return {
+              select: () => ({
+                eq: () => ({
+                  eq: () => ({
+                    eq: () => ({
+                      maybeSingle: async () => ({ data: null, error: null }),
+                    }),
+                  }),
+                }),
+              }),
+              insert: (entry: any) => ({
+                select: () => ({
+                  single: async () => {
+                    insertedFeedHistory.push(entry);
+                    return { data: { id: 'fh-1', ...entry }, error: null };
+                  },
+                }),
+              }),
+            };
+          }
+          if (table === 'publication_posts') {
+            return {
+              select: () => ({
+                eq: () => ({
+                  eq: () => ({
+                    eq: () => ({
+                      maybeSingle: async () => ({
+                        data: {
+                          id: 'post-existing-1',
+                          tenant_id: mockTenantId,
+                          source_type: 'substack_rss',
+                          source_ref_id: 'guid-existing-1',
+                          title: 'Existing',
+                          body: 'Body',
+                          canonical_url: 'https://sunshade.substack.com/p/existing',
+                          media_urls: [],
+                          status: 'queued',
+                        },
+                        error: null,
+                      }),
+                    }),
+                  }),
+                }),
+              }),
+            };
+          }
+          if (table === 'channel_connections') {
+            return {
+              select: () => ({
+                eq: () => ({
+                  eq: () =>
+                    Promise.resolve({
+                      data: [
+                        { id: 'conn-bsky-1', tenant_id: mockTenantId, platform: 'bluesky', account_handle: 'sunshade.bsky.social', status: 'active' },
+                        { id: 'conn-x-1', tenant_id: mockTenantId, platform: 'x', account_handle: '@SunShadeSystems', status: 'active' },
+                      ],
+                      error: null,
+                    }),
+                }),
+              }),
+            };
+          }
+          if (table === 'channel_dispatches') {
+            return {
+              select: () => ({
+                eq: () => ({
+                  eq: async () => ({
+                    data: [
+                      { id: 'd-bsky', idempotency_key: 'post-existing-1:conn-bsky-1', status: 'published' },
+                    ],
+                    error: null,
+                  }),
+                }),
+              }),
+              insert: async (rows: any[]) => {
+                insertedDispatches.push(...rows);
+                return { error: null };
+              },
+            };
+          }
+          throw new Error(`Unexpected table ${table}`);
+        },
+      } as unknown as SyndicationDbClient;
+
+      const xml = `<rss><channel><item>
+        <title>Existing</title>
+        <link>https://sunshade.substack.com/p/existing</link>
+        <guid>guid-existing-1</guid>
+      </item></channel></rss>`;
+
+      const mockQueue = {
+        sendBatch: vi.fn().mockImplementation(async (batch) => {
+          enqueuedBatches.push(batch);
+        }),
+      } as unknown as Queue<any>;
+
+      const summary = await handleRssCron(
+        { SUBSTACK_FEED_URLS: 'https://sunshade.substack.com/feed', SYNDICATION_QUEUE: mockQueue },
+        {
+          db: mockDb,
+          fetch: vi.fn().mockResolvedValue(new Response(xml, { status: 200 })),
+          linksClient: { createShortLink: vi.fn().mockResolvedValue(null) } as unknown as LinksClient,
+        },
+      );
+
+      expect(summary.itemsProcessed).toBe(1);
+      expect(summary.postsQueued).toBe(1);
+      expect(insertedDispatches).toHaveLength(1);
+      expect(insertedDispatches[0].idempotency_key).toBe('post-existing-1:conn-x-1');
+      expect(enqueuedBatches).toHaveLength(1);
+      expect(enqueuedBatches[0][0].body.platform).toBe('x');
+      expect(insertedFeedHistory).toHaveLength(1);
+    });
+
+    it('leaves RSS item unrecorded when SYNDICATION_QUEUE is missing and channels exist', async () => {
+      const insertedFeedHistory: any[] = [];
+
+      const mockDb = {
+        from: (table: string) => {
+          if (table === 'feed_history') {
+            return {
+              select: () => ({
+                eq: () => ({
+                  eq: () => ({
+                    eq: () => ({
+                      maybeSingle: async () => ({ data: null, error: null }),
+                    }),
+                  }),
+                }),
+              }),
+              insert: (entry: any) => ({
+                select: () => ({
+                  single: async () => {
+                    insertedFeedHistory.push(entry);
+                    return { data: entry, error: null };
+                  },
+                }),
+              }),
+            };
+          }
+          if (table === 'publication_posts') {
+            return {
+              select: () => ({
+                eq: () => ({
+                  eq: () => ({
+                    eq: () => ({
+                      maybeSingle: async () => ({
+                        data: {
+                          id: 'post-no-queue',
+                          tenant_id: mockTenantId,
+                          source_type: 'substack_rss',
+                          source_ref_id: 'guid-no-queue',
+                          title: 'No Queue',
+                          body: 'Body',
+                          canonical_url: 'https://sunshade.substack.com/p/no-queue',
+                          media_urls: [],
+                          status: 'queued',
+                        },
+                        error: null,
+                      }),
+                    }),
+                  }),
+                }),
+              }),
+            };
+          }
+          if (table === 'channel_connections') {
+            return {
+              select: () => ({
+                eq: () => ({
+                  eq: () =>
+                    Promise.resolve({
+                      data: [{ id: 'conn-bsky-1', tenant_id: mockTenantId, platform: 'bluesky', account_handle: 'sunshade.bsky.social', status: 'active' }],
+                      error: null,
+                    }),
+                }),
+              }),
+            };
+          }
+          if (table === 'channel_dispatches') {
+            return {
+              select: () => ({
+                eq: () => ({
+                  eq: async () => ({ data: [], error: null }),
+                }),
+              }),
+            };
+          }
+          throw new Error(`Unexpected table ${table}`);
+        },
+      } as unknown as SyndicationDbClient;
+
+      const xml = `<rss><channel><item>
+        <title>No Queue</title>
+        <link>https://sunshade.substack.com/p/no-queue</link>
+        <guid>guid-no-queue</guid>
+      </item></channel></rss>`;
+
+      const summary = await handleRssCron(
+        { SUBSTACK_FEED_URLS: 'https://sunshade.substack.com/feed' },
+        {
+          db: mockDb,
+          fetch: vi.fn().mockResolvedValue(new Response(xml, { status: 200 })),
+          linksClient: { createShortLink: vi.fn().mockResolvedValue(null) } as unknown as LinksClient,
+        },
+      );
+
+      expect(summary.itemsProcessed).toBe(0);
+      expect(summary.postsQueued).toBe(0);
+      expect(insertedFeedHistory).toHaveLength(0);
     });
   });
 });

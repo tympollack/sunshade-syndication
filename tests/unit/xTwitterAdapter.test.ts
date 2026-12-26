@@ -306,7 +306,7 @@ describe('XTwitterAdapter', () => {
     expect(capturedBody.media.media_ids).toEqual(['1122334455']);
   });
 
-  it('returns simulated stub post in stub mode when bearerToken is omitted', async () => {
+  it('fails closed when bearerToken is omitted without explicit allowMock', async () => {
     const fetchFn = vi.fn();
     const quotaTracker = new InMemoryXQuotaTracker();
     const adapter = new XTwitterAdapter({ fetchFn, quotaTracker });
@@ -314,6 +314,26 @@ describe('XTwitterAdapter', () => {
     const result = await adapter.dispatch({
       ...baseRequest,
       credentials: undefined,
+    });
+
+    expect(result.success).toBe(false);
+    expect(result.retryable).toBe(false);
+    expect(result.error).toContain('Missing X API bearerToken');
+    expect(fetchFn).not.toHaveBeenCalled();
+
+    const count = await quotaTracker.getMonthlyTweetCount('tenant-x-1', currentMonth);
+    expect(count).toBe(0);
+  });
+
+  it('returns simulated stub post in stub mode when allowMock is explicitly enabled', async () => {
+    const fetchFn = vi.fn();
+    const quotaTracker = new InMemoryXQuotaTracker();
+    const adapter = new XTwitterAdapter({ fetchFn, quotaTracker });
+
+    const result = await adapter.dispatch({
+      ...baseRequest,
+      credentials: undefined,
+      allowMock: true,
     });
 
     expect(result.success).toBe(true);

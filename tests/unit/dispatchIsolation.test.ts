@@ -201,12 +201,35 @@ describe('dispatchIsolation', () => {
   function createMockSupabase(
     initialDispatches: Record<string, any> = {},
     initialPosts: Record<string, any> = {},
+    initialConnections: Record<string, any> = {},
   ) {
     const dispatches: Record<string, any> = { ...initialDispatches };
     const posts: Record<string, any> = { ...initialPosts };
+    const connections: Record<string, any> = { ...initialConnections };
+    let version = 1;
 
     const db = {
       from: (table: string) => {
+        if (table === 'channel_connections') {
+          return {
+            select: () => {
+              const filters: Record<string, string> = {};
+              const builder = {
+                eq: (col: string, val: string) => {
+                  filters[col] = val;
+                  return builder;
+                },
+                maybeSingle: async () => {
+                  let rows = Object.values(connections);
+                  if (filters.tenant_id) rows = rows.filter((c) => c.tenant_id === filters.tenant_id);
+                  if (filters.id) rows = rows.filter((c) => c.id === filters.id);
+                  return { data: rows[0] ?? null, error: null };
+                },
+              };
+              return builder;
+            },
+          };
+        }
         if (table === 'channel_dispatches') {
           return {
             select: () => {
@@ -235,20 +258,24 @@ describe('dispatchIsolation', () => {
             },
             update: (updates: any) => {
               const filters: Record<string, string> = {};
+              const applyUpdate = () => {
+                const updated: any[] = [];
+                for (const [id, row] of Object.entries(dispatches)) {
+                  if (filters.id && row.id !== filters.id) continue;
+                  if (filters.idempotency_key && row.idempotency_key !== filters.idempotency_key) continue;
+                  if (filters.tenant_id && row.tenant_id !== filters.tenant_id) continue;
+                  dispatches[id] = { ...row, ...updates };
+                  updated.push({ id: row.id });
+                }
+                return updated;
+              };
               const builder = {
                 eq: (col: string, val: string) => {
                   filters[col] = val;
                   return builder;
                 },
-                then: (resolve: (val: any) => void) => {
-                  for (const [id, row] of Object.entries(dispatches)) {
-                    if (filters.id && row.id !== filters.id) continue;
-                    if (filters.idempotency_key && row.idempotency_key !== filters.idempotency_key) continue;
-                    if (filters.tenant_id && row.tenant_id !== filters.tenant_id) continue;
-                    dispatches[id] = { ...row, ...updates };
-                  }
-                  return resolve({ data: null, error: null });
-                },
+                select: async () => ({ data: applyUpdate(), error: null }),
+                then: (resolve: (val: any) => void) => resolve({ data: applyUpdate(), error: null }),
               };
               return builder;
             },
@@ -256,21 +283,44 @@ describe('dispatchIsolation', () => {
         }
         if (table === 'publication_posts') {
           return {
-            update: (updates: any) => {
+            select: () => {
               const filters: Record<string, string> = {};
               const builder = {
                 eq: (col: string, val: string) => {
                   filters[col] = val;
                   return builder;
                 },
-                then: (resolve: (val: any) => void) => {
-                  for (const [id, row] of Object.entries(posts)) {
-                    if (filters.id && row.id !== filters.id) continue;
-                    if (filters.tenant_id && row.tenant_id !== filters.tenant_id) continue;
-                    posts[id] = { ...row, ...updates };
-                  }
-                  return resolve({ data: null, error: null });
+                maybeSingle: async () => {
+                  let rows = Object.values(posts);
+                  if (filters.id) rows = rows.filter((p) => p.id === filters.id);
+                  if (filters.tenant_id) rows = rows.filter((p) => p.tenant_id === filters.tenant_id);
+                  return { data: rows[0] ?? null, error: null };
                 },
+              };
+              return builder;
+            },
+            update: (updates: any) => {
+              const filters: Record<string, string> = {};
+              const applyUpdate = () => {
+                const updated: any[] = [];
+                for (const [id, row] of Object.entries(posts)) {
+                  if (filters.id && row.id !== filters.id) continue;
+                  if (filters.tenant_id && row.tenant_id !== filters.tenant_id) continue;
+                  if (filters.status && row.status !== filters.status) continue;
+                  if (filters.updated_at && row.updated_at !== filters.updated_at) continue;
+                  version += 1;
+                  posts[id] = { ...row, ...updates, updated_at: `2026-12-26T00:00:0${version}.000Z` };
+                  updated.push({ id: row.id });
+                }
+                return updated;
+              };
+              const builder = {
+                eq: (col: string, val: string) => {
+                  filters[col] = val;
+                  return builder;
+                },
+                select: async () => ({ data: applyUpdate(), error: null }),
+                then: (resolve: (val: any) => void) => resolve({ data: applyUpdate(), error: null }),
               };
               return builder;
             },
@@ -280,7 +330,7 @@ describe('dispatchIsolation', () => {
       },
     };
 
-    return { dispatches, posts, db: db as any };
+    return { dispatches, posts, connections, db: db as any };
   }
 
   describe('atomic per-channel states & duplicate prevention', () => {
@@ -403,7 +453,11 @@ describe('dispatchIsolation', () => {
           'd-2': { id: 'd-2', post_id: 'post-full', tenant_id: 't-1', idempotency_key: 'post-full:c-x', status: 'pending', attempt: 1 },
         },
         {
-          'post-full': { id: 'post-full', tenant_id: 't-1', status: 'queued' },
+          'post-full': { id: 'post-full', tenant_id: 't-1', status: 'queued', updated_at: '2026-12-26T00:00:00.000Z' },
+        },
+        {
+          'c-bsky': { id: 'c-bsky', tenant_id: 't-1', platform: 'bluesky', status: 'active', account_handle: 'sunshade.bsky.social', account_urn: 'did:plc:sunshade', encrypted_credentials: { service: 'https://bsky.social', accessJwt: 'jwt' } },
+          'c-x': { id: 'c-x', tenant_id: 't-1', platform: 'x', status: 'active', account_handle: '@SunShadeSystems', encrypted_credentials: { bearerToken: 'x-token' } },
         },
       );
 
@@ -461,7 +515,10 @@ describe('dispatchIsolation', () => {
           'd-retry': { id: 'd-retry', post_id: 'post-retry', tenant_id: 't-1', idempotency_key: 'post-retry:c-li', status: 'pending', attempt: 1 },
         },
         {
-          'post-retry': { id: 'post-retry', tenant_id: 't-1', status: 'queued' },
+          'post-retry': { id: 'post-retry', tenant_id: 't-1', status: 'queued', updated_at: '2026-12-26T00:00:00.000Z' },
+        },
+        {
+          'c-li': { id: 'c-li', tenant_id: 't-1', platform: 'linkedin', status: 'active', account_handle: 'sunshade', account_urn: 'urn:li:organization:1', encrypted_credentials: { accessToken: 'li-token' } },
         },
       );
 
@@ -504,7 +561,11 @@ describe('dispatchIsolation', () => {
           'd-fail': { id: 'd-fail', post_id: 'post-partial', tenant_id: 't-1', idempotency_key: 'post-partial:c-li', status: 'pending', attempt: 1 },
         },
         {
-          'post-partial': { id: 'post-partial', tenant_id: 't-1', status: 'queued' },
+          'post-partial': { id: 'post-partial', tenant_id: 't-1', status: 'queued', updated_at: '2026-12-26T00:00:00.000Z' },
+        },
+        {
+          'c-bsky': { id: 'c-bsky', tenant_id: 't-1', platform: 'bluesky', status: 'active', account_handle: 'sunshade.bsky.social', account_urn: 'did:plc:sunshade', encrypted_credentials: { service: 'https://bsky.social', accessJwt: 'jwt' } },
+          'c-li': { id: 'c-li', tenant_id: 't-1', platform: 'linkedin', status: 'active', account_handle: 'sunshade', account_urn: 'urn:li:organization:1', encrypted_credentials: { accessToken: 'li-token' } },
         },
       );
 
@@ -552,7 +613,10 @@ describe('dispatchIsolation', () => {
           'd-f1': { id: 'd-f1', post_id: 'post-failed', tenant_id: 't-1', idempotency_key: 'post-failed:c-li', status: 'pending', attempt: 1 },
         },
         {
-          'post-failed': { id: 'post-failed', tenant_id: 't-1', status: 'queued' },
+          'post-failed': { id: 'post-failed', tenant_id: 't-1', status: 'queued', updated_at: '2026-12-26T00:00:00.000Z' },
+        },
+        {
+          'c-li': { id: 'c-li', tenant_id: 't-1', platform: 'linkedin', status: 'active', account_handle: 'sunshade', account_urn: 'urn:li:organization:1', encrypted_credentials: { accessToken: 'li-token' } },
         },
       );
 
@@ -579,6 +643,202 @@ describe('dispatchIsolation', () => {
 
       expect(mock.dispatches['d-f1'].status).toBe('failed');
       expect(mock.posts['post-failed'].status).toBe('failed');
+    });
+
+    it('retries instead of acking when channel_dispatches row does not exist yet', async () => {
+      const blueskyAdapter = createSuccessMockAdapter('bluesky');
+      const mock = createMockSupabase({}, {});
+
+      const msg = createMockQueueMessage({
+        dispatch_id: 'd-missing',
+        post_id: 'post-missing',
+        tenant_id: 't-1',
+        channel_connection_id: 'c-bsky',
+        platform: 'bluesky',
+        idempotency_key: 'post-missing:c-bsky',
+        attempt: 1,
+        payload: { text: 'Message arrived before DB insert' },
+      });
+
+      const outcomes = await processDispatchBatch([msg], {
+        adapters: {
+          bluesky: blueskyAdapter,
+          linkedin: createSuccessMockAdapter('linkedin'),
+          x: createSuccessMockAdapter('x'),
+          meta: createSuccessMockAdapter('meta'),
+        },
+        db: mock.db,
+      });
+
+      expect(outcomes[0]?.action).toBe('retried');
+      expect(msg.retried).toBe(true);
+      expect(msg.acked).toBe(false);
+      expect(blueskyAdapter.calls).toHaveLength(0);
+    });
+
+    it('marks dispatch failed instead of simulating publish when channel credentials are unavailable', async () => {
+      const linkedinAdapter = createSuccessMockAdapter('linkedin');
+      const mock = createMockSupabase(
+        {
+          'd-nocred': { id: 'd-nocred', post_id: 'post-nocred', tenant_id: 't-1', idempotency_key: 'post-nocred:c-li', status: 'pending', attempt: 1 },
+        },
+        {
+          'post-nocred': { id: 'post-nocred', tenant_id: 't-1', status: 'queued', updated_at: '2026-12-26T00:00:00.000Z' },
+        },
+        {
+          'c-li': { id: 'c-li', tenant_id: 't-1', platform: 'linkedin', status: 'active', account_handle: 'sunshade', encrypted_credentials: {} },
+        },
+      );
+
+      const msg = createMockQueueMessage({
+        dispatch_id: 'd-nocred',
+        post_id: 'post-nocred',
+        tenant_id: 't-1',
+        channel_connection_id: 'c-li',
+        platform: 'linkedin',
+        idempotency_key: 'post-nocred:c-li',
+        attempt: 1,
+        payload: { text: 'Should not publish stub post' },
+      });
+
+      const outcomes = await processDispatchBatch([msg], {
+        adapters: {
+          bluesky: createSuccessMockAdapter('bluesky'),
+          linkedin: linkedinAdapter,
+          x: createSuccessMockAdapter('x'),
+          meta: createSuccessMockAdapter('meta'),
+        },
+        db: mock.db,
+      });
+
+      expect(outcomes[0]?.action).toBe('failed');
+      expect(msg.acked).toBe(true);
+      expect(linkedinAdapter.calls).toHaveLength(0);
+      expect(mock.dispatches['d-nocred'].status).toBe('failed');
+      expect(mock.dispatches['d-nocred'].error_message).toContain('no stored credentials');
+      expect(mock.posts['post-nocred'].status).toBe('failed');
+    });
+
+    it('passes resolved credentials to adapter on dispatch', async () => {
+      const linkedinAdapter = createSuccessMockAdapter('linkedin');
+      const mock = createMockSupabase(
+        {
+          'd-cred': { id: 'd-cred', post_id: 'post-cred', tenant_id: 't-1', idempotency_key: 'post-cred:c-li', status: 'pending', attempt: 1 },
+        },
+        {
+          'post-cred': { id: 'post-cred', tenant_id: 't-1', status: 'queued', updated_at: '2026-12-26T00:00:00.000Z' },
+        },
+        {
+          'c-li': {
+            id: 'c-li',
+            tenant_id: 't-1',
+            platform: 'linkedin',
+            status: 'active',
+            account_handle: 'sunshade-systems',
+            account_urn: 'urn:li:organization:999',
+            encrypted_credentials: { accessToken: 'real-li-token' },
+          },
+        },
+      );
+
+      const msg = createMockQueueMessage({
+        dispatch_id: 'd-cred',
+        post_id: 'post-cred',
+        tenant_id: 't-1',
+        channel_connection_id: 'c-li',
+        platform: 'linkedin',
+        idempotency_key: 'post-cred:c-li',
+        attempt: 1,
+        payload: { text: 'Real credential dispatch' },
+      });
+
+      await processDispatchBatch([msg], {
+        adapters: {
+          bluesky: createSuccessMockAdapter('bluesky'),
+          linkedin: linkedinAdapter,
+          x: createSuccessMockAdapter('x'),
+          meta: createSuccessMockAdapter('meta'),
+        },
+        db: mock.db,
+      });
+
+      expect(linkedinAdapter.calls).toHaveLength(1);
+      expect(linkedinAdapter.calls[0]?.credentials?.['accessToken']).toBe('real-li-token');
+      expect(linkedinAdapter.calls[0]?.credentials?.['accountUrn']).toBe('urn:li:organization:999');
+      expect(linkedinAdapter.calls[0]?.credentials?.['accountHandle']).toBe('sunshade-systems');
+    });
+
+    it('never reverts a published post back to publishing during concurrent status sync', async () => {
+      const { syncPublicationPostStatus } = await import('../../apps/syndication-worker/src/lib/supabase.js');
+      let postReadCount = 0;
+      let updateCount = 0;
+      const postState = { id: 'post-race', tenant_id: 't-1', status: 'queued', updated_at: 'v1' };
+
+      const racingDb = {
+        from: (table: string) => {
+          if (table === 'publication_posts') {
+            return {
+              select: () => ({
+                eq: () => ({
+                  eq: () => ({
+                    maybeSingle: async () => {
+                      postReadCount += 1;
+                      return { data: { ...postState }, error: null };
+                    },
+                  }),
+                }),
+              }),
+              update: (payload: Record<string, unknown>) => {
+                const filters: Record<string, unknown> = {};
+                const builder = {
+                  eq: (col: string, val: unknown) => {
+                    filters[col] = val;
+                    return builder;
+                  },
+                  select: async () => {
+                    updateCount += 1;
+                    // Simulate another worker completing and marking post `published` before our stale `publishing` write lands
+                    if (updateCount === 1) {
+                      postState.status = 'published';
+                      postState.updated_at = 'v2';
+                      return { data: [], error: null };
+                    }
+                    if (filters.updated_at === postState.updated_at && filters.status === postState.status) {
+                      Object.assign(postState, payload);
+                      postState.updated_at = 'v3';
+                      return { data: [{ id: postState.id }], error: null };
+                    }
+                    return { data: [], error: null };
+                  },
+                };
+                return builder;
+              },
+            };
+          }
+          if (table === 'channel_dispatches') {
+            return {
+              select: () => ({
+                eq: () => ({
+                  eq: async () => ({
+                    // First read sees stale partial completion; second read sees both published
+                    data:
+                      postReadCount === 1
+                        ? [{ id: 'd1', status: 'published' }, { id: 'd2', status: 'pending' }]
+                        : [{ id: 'd1', status: 'published' }, { id: 'd2', status: 'published' }],
+                    error: null,
+                  }),
+                }),
+              }),
+            };
+          }
+          throw new Error(`Unexpected table ${table}`);
+        },
+      } as any;
+
+      const finalStatus = await syncPublicationPostStatus(racingDb, 'post-race', 't-1');
+      expect(finalStatus).toBe('published');
+      expect(postState.status).toBe('published');
+      expect(postReadCount).toBe(2);
     });
   });
 });

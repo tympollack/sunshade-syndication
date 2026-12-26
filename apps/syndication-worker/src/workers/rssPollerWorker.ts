@@ -8,7 +8,9 @@ import { logger } from '../lib/logger.js';
 import { LinksClient } from '../lib/linksClient.js';
 import {
   createPublicationPost,
+  deletePendingChannelDispatches,
   getActiveChannelConnections,
+  getChannelDispatchesByPost,
   getPublicationPostBySource,
   getSyndicationDbClient,
   isFeedItemProcessed,
@@ -200,10 +202,26 @@ export async function handleRssCron(
           });
         }
 
-        if (env.SYNDICATION_QUEUE && channels.length > 0) {
+        // Reconcile against existing dispatch rows so recovery after a failed feed_history write
+        // does not re-insert or resubmit channels that already have dispatch records.
+        const existingDispatches = await getChannelDispatchesByPost(db, tenantId, post.id);
+        const existingKeys = new Set(existingDispatches.map((d) => d.idempotency_key));
+        const missingChannels = channels.filter((ch) => !existingKeys.has(`${post!.id}:${ch.id}`));
+
+        if (missingChannels.length > 0 && !env.SYNDICATION_QUEUE) {
+          logger.error('SYNDICATION_QUEUE binding is not configured; leaving RSS item unrecorded for retry', {
+            feedUrl,
+            itemGuid: item.guid,
+            postId: post.id,
+            channelCount: missingChannels.length,
+          });
+          continue;
+        }
+
+        if (env.SYNDICATION_QUEUE && missingChannels.length > 0) {
           const queueMessages: Array<{ body: ChannelDispatchJob }> = [];
 
-          for (const ch of channels) {
+          for (const ch of missingChannels) {
             let channelShortUrl = post.short_url ?? undefined;
             try {
               const channelShortLink = await linksClient.createShortLink({
@@ -254,10 +272,9 @@ export async function handleRssCron(
             });
           }
 
-          await env.SYNDICATION_QUEUE.sendBatch(queueMessages);
-          summary.postsQueued += queueMessages.length;
+          const dispatchIds = queueMessages.map((msg) => msg.body.dispatch_id);
 
-          // Record initial pending dispatches to track state and allow post status sync on completion
+          // Persist pending dispatch intent BEFORE making messages visible to queue consumers
           await recordChannelDispatches(
             db,
             queueMessages.map((msg) => ({
@@ -271,6 +288,14 @@ export async function handleRssCron(
               attempt: 1,
             })),
           );
+
+          try {
+            await env.SYNDICATION_QUEUE.sendBatch(queueMessages);
+            summary.postsQueued += queueMessages.length;
+          } catch (enqueueErr) {
+            await deletePendingChannelDispatches(db, tenantId, dispatchIds).catch(() => undefined);
+            throw enqueueErr;
+          }
         }
 
         // Record feed history after post creation and queueing succeed

@@ -36,15 +36,23 @@ export class MetaGraphAdapter implements SocialAdapter {
       request.credentials?.['pageAccessToken'] ?? request.credentials?.['accessToken'] ?? '',
     );
 
-    // 1. Stub / Mock mode when no credentials provided
+    // 1. Missing credentials: only simulate when mock mode is explicitly enabled
     if (!token) {
-      const mockPostId = `${pageId}_stub-${Date.now()}`;
+      if (request.allowMock) {
+        const mockPostId = `${pageId}_stub-${Date.now()}`;
+        return {
+          success: true,
+          platformPostId: mockPostId,
+          platformUrl: `https://facebook.com/${mockPostId}`,
+          statusCode: 200,
+          retryable: false,
+        };
+      }
+
       return {
-        success: true,
-        platformPostId: mockPostId,
-        platformUrl: `https://facebook.com/${mockPostId}`,
-        statusCode: 200,
+        success: false,
         retryable: false,
+        error: 'Missing Meta pageAccessToken/accessToken credential.',
       };
     }
 

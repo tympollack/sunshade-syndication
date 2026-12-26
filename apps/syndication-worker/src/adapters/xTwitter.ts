@@ -142,16 +142,24 @@ export class XTwitterAdapter implements SocialAdapter {
       };
     }
 
-    // 3. Stub / Mock mode when bearerToken is omitted
+    // 3. Missing credentials: only simulate when mock mode is explicitly enabled
     if (!request.credentials || !request.credentials['bearerToken']) {
-      const mockRootId = `1800000000000000${Math.floor(Math.random() * 1000)}`;
-      await quotaTracker.recordTweetsPublished(request.tenantId, currentYearMonth, chunks.length);
+      if (request.allowMock) {
+        const mockRootId = `1800000000000000${Math.floor(Math.random() * 1000)}`;
+        await quotaTracker.recordTweetsPublished(request.tenantId, currentYearMonth, chunks.length);
+        return {
+          success: true,
+          platformPostId: mockRootId,
+          platformUrl: `https://x.com/SunShadeSystems/status/${mockRootId}`,
+          statusCode: 200,
+          retryable: false,
+        };
+      }
+
       return {
-        success: true,
-        platformPostId: mockRootId,
-        platformUrl: `https://x.com/SunShadeSystems/status/${mockRootId}`,
-        statusCode: 200,
+        success: false,
         retryable: false,
+        error: 'Missing X API bearerToken credential.',
       };
     }
 

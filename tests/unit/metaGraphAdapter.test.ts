@@ -174,13 +174,29 @@ describe('MetaGraphAdapter', () => {
     ]);
   });
 
-  it('returns simulated stub post in stub mode when accessToken is omitted', async () => {
+  it('fails closed when accessToken is omitted without explicit allowMock', async () => {
     const fetchFn = vi.fn();
     const adapter = new MetaGraphAdapter({ fetchFn });
 
     const result = await adapter.dispatch({
       ...baseRequest,
       credentials: { pageId: 'page_custom_id' },
+    });
+
+    expect(result.success).toBe(false);
+    expect(result.retryable).toBe(false);
+    expect(result.error).toContain('Missing Meta pageAccessToken');
+    expect(fetchFn).not.toHaveBeenCalled();
+  });
+
+  it('returns simulated stub post in stub mode when allowMock is explicitly enabled', async () => {
+    const fetchFn = vi.fn();
+    const adapter = new MetaGraphAdapter({ fetchFn });
+
+    const result = await adapter.dispatch({
+      ...baseRequest,
+      credentials: { pageId: 'page_custom_id' },
+      allowMock: true,
     });
 
     expect(result.success).toBe(true);

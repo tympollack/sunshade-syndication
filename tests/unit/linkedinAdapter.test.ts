@@ -201,13 +201,36 @@ describe('LinkedInAdapter', () => {
     expect(media[0].title.text).toBe('Release v2 Overview');
   });
 
-  it('returns simulated stub post in stub mode when credentials omitted', async () => {
+  it('fails closed when credentials or authorUrn are omitted without explicit allowMock', async () => {
+    const fetchFn = vi.fn();
+    const adapter = new LinkedInAdapter({ fetchFn });
+
+    const missingCreds = await adapter.dispatch({
+      ...baseRequest,
+      credentials: undefined,
+    });
+    expect(missingCreds.success).toBe(false);
+    expect(missingCreds.retryable).toBe(false);
+    expect(missingCreds.error).toContain('Missing LinkedIn accessToken');
+
+    const missingUrn = await adapter.dispatch({
+      ...baseRequest,
+      credentials: { accessToken: 'test-token' },
+    });
+    expect(missingUrn.success).toBe(false);
+    expect(missingUrn.retryable).toBe(false);
+    expect(missingUrn.error).toContain('Missing LinkedIn author URN');
+    expect(fetchFn).not.toHaveBeenCalled();
+  });
+
+  it('returns simulated stub post in stub mode when allowMock is explicitly enabled', async () => {
     const fetchFn = vi.fn();
     const adapter = new LinkedInAdapter({ fetchFn });
 
     const result = await adapter.dispatch({
       ...baseRequest,
       credentials: undefined,
+      allowMock: true,
     });
 
     expect(result.success).toBe(true);

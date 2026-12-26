@@ -249,14 +249,21 @@ describe('tokenRefreshWorker', () => {
                 }),
               }),
             }),
-            update: (payload: Record<string, unknown>) => ({
-              eq: (fieldA: string, id: string) => ({
-                eq: () => {
-                  updatedRecords.push({ id, ...payload });
-                  return Promise.resolve({ error: null });
+            update: (payload: Record<string, unknown>) => {
+              const filters: Record<string, unknown> = {};
+              const builder = {
+                eq: (col: string, val: unknown) => {
+                  filters[col] = val;
+                  return builder;
                 },
-              }),
-            }),
+                select: async () => {
+                  const id = String(filters['id']);
+                  updatedRecords.push({ id, ...payload });
+                  return { data: [{ id }], error: null };
+                },
+              };
+              return builder;
+            },
           };
         },
       };
@@ -321,6 +328,120 @@ describe('tokenRefreshWorker', () => {
       expect(bskyUpdate?.status).toBe('active');
       expect(bskyUpdate?.encrypted_credentials?.['accessJwt']).toBe('refreshed-bsky-access-jwt');
       expect(bskyUpdate?.encrypted_credentials?.['refreshJwt']).toBe('refreshed-bsky-refresh-jwt');
+    });
+
+    it('does not mark a connection expired when another run rotated its credentials concurrently', async () => {
+      const now = new Date('2026-12-26T06:00:00.000Z');
+      const liveRow = {
+        id: 'c-x-race',
+        tenant_id: 't-1',
+        platform: 'x' as SocialPlatform,
+        account_handle: '@SunShadeSystems',
+        status: 'active',
+        token_expires_at: '2026-12-26T07:00:00.000Z',
+        updated_at: '2026-12-26T05:00:00.000Z',
+        encrypted_credentials: {
+          refreshToken: 'old-refresh-token',
+          clientId: 'x-cid',
+        },
+      };
+
+      const mockDb: any = {
+        from: () => ({
+          select: () => ({
+            eq: () => ({
+              not: () => ({
+                lte: async () => ({ data: [{ ...liveRow }], error: null }),
+              }),
+            }),
+          }),
+          update: (payload: Record<string, unknown>) => {
+            const filters: Record<string, unknown> = {};
+            const builder = {
+              eq: (col: string, val: unknown) => {
+                filters[col] = val;
+                return builder;
+              },
+              select: async () => {
+                if (
+                  filters['status'] !== liveRow.status ||
+                  filters['token_expires_at'] !== liveRow.token_expires_at ||
+                  filters['updated_at'] !== liveRow.updated_at
+                ) {
+                  return { data: [], error: null };
+                }
+                Object.assign(liveRow, payload);
+                return { data: [{ id: liveRow.id }], error: null };
+              },
+            };
+            return builder;
+          },
+        }),
+      };
+
+      const mockFetch: FetchFunction = vi.fn().mockImplementation(async () => {
+        // Simulate concurrent winner rotating the token before our invalid_grant arrives
+        liveRow.token_expires_at = '2026-12-26T08:00:00.000Z';
+        liveRow.updated_at = '2026-12-26T06:00:01.000Z';
+        return new Response(JSON.stringify({ error: 'invalid_grant' }), { status: 400 });
+      });
+
+      const summary = await handleTokenRefreshCron({}, { db: mockDb, fetchFn: mockFetch, now: () => now });
+      expect(summary.scanned).toBe(1);
+      expect(summary.expired).toBe(0);
+      expect(summary.skipped).toBe(1);
+      expect(liveRow.status).toBe('active');
+    });
+
+    it('skips the 30-min token refresh cycle at the 06:00 UTC daily cron slot', async () => {
+      const worker = (await import('../../apps/syndication-worker/src/index.js')).default;
+      const rssModule = await import('../../apps/syndication-worker/src/workers/rssPollerWorker.js');
+      const tokenModule = await import('../../apps/syndication-worker/src/workers/tokenRefreshWorker.js');
+
+      const rssSpy = vi.spyOn(rssModule, 'handleRssCron').mockResolvedValue({
+        feedsPolled: 0,
+        itemsFound: 0,
+        itemsProcessed: 0,
+        itemsSkipped: 0,
+        shortlinksMinted: 0,
+        postsQueued: 0,
+      });
+      const refreshSpy = vi.spyOn(tokenModule, 'handleTokenRefreshCron').mockResolvedValue({
+        scanned: 0,
+        refreshed: 0,
+        expired: 0,
+        failed: 0,
+        skipped: 0,
+      });
+
+      try {
+        await worker.scheduled!(
+          {
+            cron: '*/30 * * * *',
+            scheduledTime: Date.UTC(2026, 11, 26, 6, 0, 0),
+            noRetry: () => undefined,
+          } as unknown as ScheduledController,
+          {},
+          {} as ExecutionContext,
+        );
+        expect(rssSpy).toHaveBeenCalledTimes(1);
+        expect(refreshSpy).not.toHaveBeenCalled();
+
+        await worker.scheduled!(
+          {
+            cron: '*/30 * * * *',
+            scheduledTime: Date.UTC(2026, 11, 26, 6, 30, 0),
+            noRetry: () => undefined,
+          } as unknown as ScheduledController,
+          {},
+          {} as ExecutionContext,
+        );
+        expect(rssSpy).toHaveBeenCalledTimes(2);
+        expect(refreshSpy).toHaveBeenCalledTimes(1);
+      } finally {
+        rssSpy.mockRestore();
+        refreshSpy.mockRestore();
+      }
     });
   });
 });

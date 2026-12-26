@@ -187,13 +187,29 @@ describe('BlueskyAdapter', () => {
     expect(capturedBody.record.embed.external.title).toBe('SunShade Launch');
   });
 
-  it('returns simulated success in stub mode when credentials are not configured', async () => {
+  it('fails closed when credentials are omitted without explicit allowMock', async () => {
     const fetchFn = vi.fn();
     const adapter = new BlueskyAdapter({ fetchFn });
 
     const result = await adapter.dispatch({
       ...baseRequest,
       credentials: undefined,
+    });
+
+    expect(result.success).toBe(false);
+    expect(result.retryable).toBe(false);
+    expect(result.error).toContain('Missing Bluesky credentials');
+    expect(fetchFn).not.toHaveBeenCalled();
+  });
+
+  it('returns simulated success in stub mode when allowMock is explicitly enabled', async () => {
+    const fetchFn = vi.fn();
+    const adapter = new BlueskyAdapter({ fetchFn });
+
+    const result = await adapter.dispatch({
+      ...baseRequest,
+      credentials: undefined,
+      allowMock: true,
     });
 
     expect(result.success).toBe(true);

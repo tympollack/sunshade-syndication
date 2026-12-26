@@ -292,7 +292,10 @@ describe('trackerWebhook', () => {
             select: () => ({
               eq: () => ({
                 eq: async () => ({
-                  data: [{ id: 'd1' }, { id: 'd2' }],
+                  data: [
+                    { id: 'd1', idempotency_key: 'existing-post-id:c1' },
+                    { id: 'd2', idempotency_key: 'existing-post-id:c2' },
+                  ],
                   error: null,
                 }),
               }),
@@ -443,5 +446,164 @@ describe('trackerWebhook', () => {
     expect(enqueuedBatches[0][0].body.post_id).toBe('existing-unbroadcast-post');
     expect(insertedDispatches).toHaveLength(1);
     expect(insertedDispatches[0].post_id).toBe('existing-unbroadcast-post');
+  });
+
+  it('persists pending dispatches before sendBatch and rolls them back on enqueue failure', async () => {
+    const callOrder: string[] = [];
+    const deletedPendingIds: string[] = [];
+
+    const mockDb = {
+      from: (table: string) => {
+        if (table === 'publication_posts') {
+          return {
+            select: () => ({
+              eq: () => ({
+                eq: () => ({
+                  eq: () => ({
+                    maybeSingle: async () => ({
+                      data: {
+                        id: 'post-order-test',
+                        tenant_id: VALID_PAYLOAD.tenant_id,
+                        source_type: 'tracker',
+                        source_ref_id: 'SYN-104',
+                        title: VALID_PAYLOAD.data.title,
+                        body: VALID_PAYLOAD.data.summary,
+                        canonical_url: VALID_PAYLOAD.data.canonical_url,
+                        media_urls: [],
+                        status: 'queued',
+                      },
+                      error: null,
+                    }),
+                  }),
+                }),
+              }),
+            }),
+          };
+        }
+        if (table === 'channel_connections') {
+          return {
+            select: () => ({
+              eq: () => ({
+                eq: async () => ({
+                  data: [{ id: 'conn-bsky', tenant_id: VALID_PAYLOAD.tenant_id, platform: 'bluesky', account_handle: 'sunshade.bsky.social', status: 'active' }],
+                  error: null,
+                }),
+              }),
+            }),
+          };
+        }
+        if (table === 'channel_dispatches') {
+          return {
+            select: () => ({
+              eq: () => ({
+                eq: async () => ({ data: [], error: null }),
+              }),
+            }),
+            insert: async () => {
+              callOrder.push('insert_pending');
+              return { error: null };
+            },
+            delete: () => ({
+              eq: () => ({
+                eq: () => ({
+                  in: async (_col: string, ids: string[]) => {
+                    callOrder.push('delete_pending');
+                    deletedPendingIds.push(...ids);
+                    return { error: null };
+                  },
+                }),
+              }),
+            }),
+          };
+        }
+        throw new Error(`Unexpected table ${table}`);
+      },
+    } as unknown as SyndicationDbClient;
+
+    const mockQueue = {
+      sendBatch: vi.fn().mockImplementation(async () => {
+        callOrder.push('send_batch');
+        throw new Error('Queue temporarily unavailable');
+      }),
+    } as unknown as Queue<any>;
+
+    const req = await createSignedRequest(VALID_PAYLOAD, TEST_SECRET);
+    const res = await handleTrackerWebhook(
+      req,
+      { TRACKER_WEBHOOK_SECRET: TEST_SECRET, SYNDICATION_QUEUE: mockQueue },
+      { db: mockDb, linksClient: { createShortLink: vi.fn().mockResolvedValue(null) } as unknown as LinksClient },
+    );
+
+    expect(res.status).toBe(503);
+    expect(callOrder).toEqual(['insert_pending', 'send_batch', 'delete_pending']);
+    expect(deletedPendingIds).toHaveLength(1);
+  });
+
+  it('returns 503 instead of claiming queuedChannels when SYNDICATION_QUEUE binding is missing', async () => {
+    const mockDb = {
+      from: (table: string) => {
+        if (table === 'publication_posts') {
+          return {
+            select: () => ({
+              eq: () => ({
+                eq: () => ({
+                  eq: () => ({
+                    maybeSingle: async () => ({
+                      data: {
+                        id: 'post-missing-q',
+                        tenant_id: VALID_PAYLOAD.tenant_id,
+                        source_type: 'tracker',
+                        source_ref_id: 'SYN-104',
+                        title: VALID_PAYLOAD.data.title,
+                        body: VALID_PAYLOAD.data.summary,
+                        canonical_url: VALID_PAYLOAD.data.canonical_url,
+                        media_urls: [],
+                        status: 'queued',
+                      },
+                      error: null,
+                    }),
+                  }),
+                }),
+              }),
+            }),
+          };
+        }
+        if (table === 'channel_connections') {
+          return {
+            select: () => ({
+              eq: () => ({
+                eq: async () => ({
+                  data: [{ id: 'conn-bsky', tenant_id: VALID_PAYLOAD.tenant_id, platform: 'bluesky', account_handle: 'sunshade.bsky.social', status: 'active' }],
+                  error: null,
+                }),
+              }),
+            }),
+          };
+        }
+        if (table === 'channel_dispatches') {
+          return {
+            select: () => ({
+              eq: () => ({
+                eq: async () => ({ data: [], error: null }),
+              }),
+            }),
+          };
+        }
+        throw new Error(`Unexpected table ${table}`);
+      },
+    } as unknown as SyndicationDbClient;
+
+    const req = await createSignedRequest(VALID_PAYLOAD, TEST_SECRET);
+    const res = await handleTrackerWebhook(
+      req,
+      { TRACKER_WEBHOOK_SECRET: TEST_SECRET },
+      { db: mockDb, linksClient: { createShortLink: vi.fn().mockResolvedValue(null) } as unknown as LinksClient },
+    );
+
+    expect(res.status).toBe(503);
+    const body = (await res.json()) as { accepted: boolean; queuedChannels: number; error: string };
+    expect(body.accepted).toBe(false);
+    expect(body.queuedChannels).toBe(0);
+    expect(body.error).toContain('SYNDICATION_QUEUE');
   });
 });

@@ -18,9 +18,9 @@ const HTML_ENTITIES: Record<string, string> = {
   '&nbsp;': ' ',
 };
 
-// Regex matching HTML tags (e.g. <p>, <div class="x">, <br/>, </b>) while avoiding
+// Regex matching HTML tags (e.g. <p>, <h2>, <div class="x">, <br/>, </b>) while avoiding
 // false matches on comparison operators (< 10ms) or single-letter generic placeholders (<T>)
-const HTML_TAG_REGEX = /<(?:\/?[a-zA-Z]{2,}|\/?(?:p|b|i|u|a|s|q))(?:\s+[^>]*)?\/?>/gi;
+const HTML_TAG_REGEX = /<(?:\/?[a-zA-Z]{2,}|\/?(?:h[1-6]|p|b|i|u|a|s|q))(?:\s+[^>]*)?\/?>/gi;
 
 /**
  * Strips HTML tags, decodes common HTML entities, and normalizes whitespace.

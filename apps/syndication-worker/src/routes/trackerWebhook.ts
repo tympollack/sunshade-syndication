@@ -9,7 +9,9 @@ import { logger } from '../lib/logger.js';
 import { LinksClient } from '../lib/linksClient.js';
 import {
   createPublicationPost,
+  deletePendingChannelDispatches,
   getActiveChannelConnections,
+  getChannelDispatchesByPost,
   getPublicationPostBySource,
   getSyndicationDbClient,
   recordChannelDispatches,
@@ -90,7 +92,7 @@ export async function handleTrackerWebhook(
   const db = options.db ?? getSyndicationDbClient(env);
   const linksClient = options.linksClient ?? new LinksClient(env);
 
-  // Idempotency check: if post exists, verify if channel dispatches were already successfully enqueued
+  // Idempotency check: if post exists, verify if channel dispatches were already recorded
   const existingPost = await getPublicationPostBySource(
     db,
     payload.tenant_id,
@@ -98,29 +100,25 @@ export async function handleTrackerWebhook(
     payload.data.external_ref_id,
   );
 
-  if (existingPost) {
-    const { data: existingDispatches } = await db
-      .from('channel_dispatches')
-      .select('id')
-      .eq('tenant_id', payload.tenant_id)
-      .eq('post_id', existingPost.id);
+  const existingDispatches = existingPost
+    ? await getChannelDispatchesByPost(db, payload.tenant_id, existingPost.id)
+    : [];
 
-    if (existingDispatches && existingDispatches.length > 0) {
-      logger.info('Tracker webhook item already processed and dispatched; skipping duplicate broadcast', {
+  if (existingPost && existingDispatches.length > 0) {
+    logger.info('Tracker webhook item already processed and dispatched; skipping duplicate broadcast', {
+      postId: existingPost.id,
+      externalRefId: payload.data.external_ref_id,
+      dispatchCount: existingDispatches.length,
+    });
+    return new Response(
+      JSON.stringify({
+        accepted: true,
+        duplicate: true,
         postId: existingPost.id,
-        externalRefId: payload.data.external_ref_id,
-        dispatchCount: existingDispatches.length,
-      });
-      return new Response(
-        JSON.stringify({
-          accepted: true,
-          duplicate: true,
-          postId: existingPost.id,
-          message: 'Item already syndicated',
-        }),
-        { status: 200, headers: { 'Content-Type': 'application/json' } },
-      );
-    }
+        message: 'Item already syndicated',
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } },
+    );
   }
 
   // Reuse existing post if previous run failed before dispatching, or create new post
@@ -160,6 +158,25 @@ export async function handleTrackerWebhook(
   const targetChannels = payload.data.target_platforms
     ? channels.filter((ch) => payload.data.target_platforms!.includes(ch.platform))
     : channels;
+
+  if (targetChannels.length > 0 && !env.SYNDICATION_QUEUE) {
+    logger.error('SYNDICATION_QUEUE binding is not configured; cannot enqueue tracker dispatch jobs', {
+      postId: post.id,
+      externalRefId: payload.data.external_ref_id,
+      channelCount: targetChannels.length,
+    });
+    return new Response(
+      JSON.stringify({
+        accepted: false,
+        error: 'SYNDICATION_QUEUE binding is not configured',
+        postId: post.id,
+        queuedChannels: 0,
+      }),
+      { status: 503, headers: { 'Content-Type': 'application/json' } },
+    );
+  }
+
+  let queuedChannels = 0;
 
   if (env.SYNDICATION_QUEUE && targetChannels.length > 0) {
     const queueMessages: Array<{ body: ChannelDispatchJob }> = [];
@@ -214,9 +231,9 @@ export async function handleTrackerWebhook(
       });
     }
 
-    await env.SYNDICATION_QUEUE.sendBatch(queueMessages);
+    const dispatchIds = queueMessages.map((msg) => msg.body.dispatch_id);
 
-    // Record pending dispatches in channel_dispatches to protect against duplicate retry submission
+    // Persist pending dispatch intent BEFORE making messages visible to queue consumers
     await recordChannelDispatches(
       db,
       queueMessages.map((msg) => ({
@@ -230,19 +247,39 @@ export async function handleTrackerWebhook(
         attempt: 1,
       })),
     );
+
+    try {
+      await env.SYNDICATION_QUEUE.sendBatch(queueMessages);
+      queuedChannels = queueMessages.length;
+    } catch (enqueueErr) {
+      logger.error('Failed to enqueue tracker dispatch batch; rolling back pending dispatch rows', {
+        postId: post.id,
+        error: enqueueErr instanceof Error ? enqueueErr.message : String(enqueueErr),
+      });
+      await deletePendingChannelDispatches(db, payload.tenant_id, dispatchIds).catch(() => undefined);
+      return new Response(
+        JSON.stringify({
+          accepted: false,
+          error: 'Failed to enqueue dispatch batch',
+          postId: post.id,
+          queuedChannels: 0,
+        }),
+        { status: 503, headers: { 'Content-Type': 'application/json' } },
+      );
+    }
   }
 
   logger.info('Queued tracker item for syndication', {
     postId: post.id,
     externalRefId: payload.data.external_ref_id,
-    channelCount: targetChannels.length,
+    channelCount: queuedChannels,
   });
 
   return new Response(
     JSON.stringify({
       accepted: true,
       postId: post.id,
-      queuedChannels: targetChannels.length,
+      queuedChannels,
     }),
     { status: 202, headers: { 'Content-Type': 'application/json' } },
   );

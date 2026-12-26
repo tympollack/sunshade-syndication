@@ -76,17 +76,25 @@ export class BlueskyAdapter implements SocialAdapter {
     const resolveMentions = (request.credentials?.['resolveMentions'] as Record<string, string>) ?? {};
     const facets = detectBlueskyFacets(request.text, resolveMentions);
 
-    // 3. Stub / Mock mode when no credentials provided
+    // 3. Missing credentials: only simulate when mock mode is explicitly enabled
     if (!request.credentials || (!request.credentials['service'] && !request.credentials['accessJwt'])) {
-      const mockRkey = `stub-${Date.now().toString(36)}`;
-      const mockDid = String(request.credentials?.['did'] ?? 'did:plc:mock');
-      const mockHandle = String(request.credentials?.['accountHandle'] ?? 'mock.bsky.social');
+      if (request.allowMock) {
+        const mockRkey = `stub-${Date.now().toString(36)}`;
+        const mockDid = String(request.credentials?.['did'] ?? 'did:plc:mock');
+        const mockHandle = String(request.credentials?.['accountHandle'] ?? 'mock.bsky.social');
+        return {
+          success: true,
+          platformPostId: `at://${mockDid}/app.bsky.feed.post/${mockRkey}`,
+          platformUrl: `https://bsky.app/profile/${mockHandle}/post/${mockRkey}`,
+          statusCode: 200,
+          retryable: false,
+        };
+      }
+
       return {
-        success: true,
-        platformPostId: `at://${mockDid}/app.bsky.feed.post/${mockRkey}`,
-        platformUrl: `https://bsky.app/profile/${mockHandle}/post/${mockRkey}`,
-        statusCode: 200,
+        success: false,
         retryable: false,
+        error: 'Missing Bluesky credentials (service/accessJwt).',
       };
     }
 

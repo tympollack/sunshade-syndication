@@ -14,6 +14,7 @@ export interface ChannelConnectionRecord {
   account_urn?: string | null;
   status: string;
   token_expires_at: string | null;
+  updated_at?: string | null;
   encrypted_credentials?: Record<string, unknown>;
   metadata?: Record<string, unknown>;
 }
@@ -444,7 +445,7 @@ export async function handleTokenRefreshCron(
   // Query active channel connections expiring on or before the horizon
   const { data, error } = await db
     .from('channel_connections')
-    .select('id, tenant_id, platform, account_handle, account_urn, status, token_expires_at, encrypted_credentials, metadata')
+    .select('id, tenant_id, platform, account_handle, account_urn, status, token_expires_at, updated_at, encrypted_credentials, metadata')
     .eq('status', 'active')
     .not('token_expires_at', 'is', null)
     .lte('token_expires_at', cutoffIso);
@@ -479,7 +480,7 @@ export async function handleTokenRefreshCron(
     if (refreshResult.success && refreshResult.accessToken && refreshResult.tokenExpiresAt) {
       const updatedCredentials = buildUpdatedCredentials(conn.platform, creds, refreshResult);
 
-      const { error: updateErr } = await db
+      let updateQuery = db
         .from('channel_connections')
         .update({
           token_expires_at: refreshResult.tokenExpiresAt,
@@ -487,7 +488,17 @@ export async function handleTokenRefreshCron(
           status: 'active',
         })
         .eq('id', conn.id)
-        .eq('tenant_id', conn.tenant_id);
+        .eq('tenant_id', conn.tenant_id)
+        .eq('status', 'active');
+
+      if (conn.token_expires_at !== null) {
+        updateQuery = updateQuery.eq('token_expires_at', conn.token_expires_at);
+      }
+      if (conn.updated_at !== undefined && conn.updated_at !== null) {
+        updateQuery = updateQuery.eq('updated_at', conn.updated_at);
+      }
+
+      const { data: updatedRows, error: updateErr } = await updateQuery.select('id');
 
       if (updateErr) {
         summary.failed += 1;
@@ -495,6 +506,13 @@ export async function handleTokenRefreshCron(
           connectionId: conn.id,
           platform: conn.platform,
           error: updateErr.message,
+        });
+      } else if (!updatedRows || updatedRows.length === 0) {
+        summary.skipped += 1;
+        logger.info('Skipped saving refreshed credentials because connection changed concurrently', {
+          connectionId: conn.id,
+          platform: conn.platform,
+          accountHandle: conn.account_handle,
         });
       } else {
         summary.refreshed += 1;
@@ -509,26 +527,44 @@ export async function handleTokenRefreshCron(
     }
 
     if (refreshResult.isPermanentAuthFailure) {
-      summary.expired += 1;
-      const { error: expireErr } = await db
+      let expireQuery = db
         .from('channel_connections')
         .update({ status: 'expired' })
         .eq('id', conn.id)
-        .eq('tenant_id', conn.tenant_id);
+        .eq('tenant_id', conn.tenant_id)
+        .eq('status', 'active');
+
+      if (conn.token_expires_at !== null) {
+        expireQuery = expireQuery.eq('token_expires_at', conn.token_expires_at);
+      }
+      if (conn.updated_at !== undefined && conn.updated_at !== null) {
+        expireQuery = expireQuery.eq('updated_at', conn.updated_at);
+      }
+
+      const { data: expiredRows, error: expireErr } = await expireQuery.select('id');
 
       if (expireErr) {
+        summary.failed += 1;
         logger.error('Failed to mark connection expired', {
           connectionId: conn.id,
           error: expireErr.message,
         });
+      } else if (!expiredRows || expiredRows.length === 0) {
+        summary.skipped += 1;
+        logger.info('Skipped marking connection expired because credentials changed concurrently', {
+          connectionId: conn.id,
+          platform: conn.platform,
+          accountHandle: conn.account_handle,
+        });
+      } else {
+        summary.expired += 1;
+        logger.warn('OAuth refresh token rejected permanently; marked connection expired', {
+          connectionId: conn.id,
+          platform: conn.platform,
+          accountHandle: conn.account_handle,
+          reason: refreshResult.error,
+        });
       }
-
-      logger.warn('OAuth refresh token rejected permanently; marked connection expired', {
-        connectionId: conn.id,
-        platform: conn.platform,
-        accountHandle: conn.account_handle,
-        reason: refreshResult.error,
-      });
       continue;
     }
 

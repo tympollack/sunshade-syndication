@@ -25,7 +25,7 @@ export const ChannelConnectionSchema = z.object({
   account_urn: z.string().min(1).nullable().optional(),
   status: ChannelConnectionStatusSchema,
   token_expires_at: z.string().datetime().nullable().optional(),
-  metadata: z.record(z.unknown()).default({}),
+  metadata: z.record(z.string(), z.unknown()).default({}),
   created_at: z.string().datetime().optional(),
   updated_at: z.string().datetime().optional(),
 });

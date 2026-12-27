@@ -104,7 +104,7 @@ function validateEnvExample() {
   try {
     content = readFileSync(envExamplePath, 'utf8');
   } catch (err) {
-    throw new Error(`Failed to read .env.example: ${err.message}`);
+    throw new Error(`Failed to read .env.example: ${err.message}`, { cause: err });
   }
 
   const missing = REQUIRED_SECRETS.filter((secret) => !content.includes(secret));
@@ -121,7 +121,7 @@ function validateWranglerConfig() {
   try {
     content = readFileSync(wranglerPath, 'utf8');
   } catch (err) {
-    throw new Error(`Failed to read wrangler.toml: ${err.message}`);
+    throw new Error(`Failed to read wrangler.toml: ${err.message}`, { cause: err });
   }
 
   if (!content.includes('publish.sunshade.icu')) {

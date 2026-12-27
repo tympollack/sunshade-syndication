@@ -23,8 +23,8 @@
     "seed:mock": "tsx scripts/seed-mock.ts"
   },
   "devDependencies": {
-    "@types/node": "^22.10.2",
-    "tsx": "^4.19.2",
+    "@types/node": "^22.20.8",
+    "tsx": "^4.23.16",
     "typescript": "^5.7.2",
     "vitest": "^3.0.0"
   },

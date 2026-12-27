@@ -10,7 +10,7 @@
     "deploy:staging": "wrangler deploy --env staging"
   },
   "dependencies": {
-    "@supabase/supabase-js": "^2.49.1",
+    "@supabase/supabase-js": "^2.121.0",
     "@digitalcanopy/syndication-core": "*"
   },
   "devDependencies": {

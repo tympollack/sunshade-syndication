@@ -164,6 +164,7 @@ export async function createPublicationPost(
     short_url?: string;
     media_urls?: string[];
     status?: string;
+    scheduled_at?: string | null;
   },
 ): Promise<PublicationPost> {
   const { data, error } = await db
@@ -188,8 +189,157 @@ export async function createPublicationPost(
   return data as PublicationPost;
 }
 
+export interface ChannelSecretRecord {
+  connection_id: string;
+  tenant_id: string;
+  platform: SocialPlatform;
+  account_handle: string;
+  account_urn?: string | null;
+  status: string;
+  token_expires_at: string | null;
+  updated_at?: string | null;
+  access_token: string | null;
+  refresh_token: string | null;
+  access_token_secret_id: string | null;
+  refresh_token_secret_id: string | null;
+}
+
+export interface UpsertChannelSecretsParams {
+  connectionId: string;
+  accessToken?: string;
+  refreshToken?: string;
+  tokenExpiresAt?: string;
+  status?: 'active' | 'expired' | 'revoked' | 'error';
+  expectedTokenExpiresAt?: string | null;
+  expectedUpdatedAt?: string | null;
+}
+
+export interface UpsertChannelSecretsResult {
+  updated: boolean;
+  reason?: string;
+  connection_id: string;
+  access_token_secret_id?: string | null;
+  refresh_token_secret_id?: string | null;
+  token_expires_at?: string | null;
+  status?: string;
+}
+
 /**
- * Queries a single channel connection record (including credentials) scoped strictly to tenant and ID.
+ * Merges decrypted Supabase Vault tokens into the credential shape expected by
+ * each platform adapter and OAuth refresh handler without persisting plaintext.
+ */
+export function applyVaultTokensToCredentials(
+  platform: SocialPlatform,
+  baseCredentials: Record<string, unknown>,
+  accessToken?: string | null,
+  refreshToken?: string | null,
+): Record<string, unknown> {
+  const merged: Record<string, unknown> = { ...baseCredentials };
+
+  if (platform === 'meta') {
+    // Role-aware mapping for Meta:
+    // - access_token stores the publishing pageAccessToken (or accessToken fallback)
+    // - refresh_token stores the renewable long-lived userAccessToken
+    if (accessToken) {
+      merged['pageAccessToken'] = accessToken;
+    }
+    if (refreshToken) {
+      merged['userAccessToken'] = refreshToken;
+      merged['accessToken'] = refreshToken;
+    } else if (accessToken) {
+      merged['accessToken'] = accessToken;
+      if (!merged['userAccessToken']) {
+        merged['userAccessToken'] = accessToken;
+      }
+    }
+    return merged;
+  }
+
+  if (accessToken) {
+    merged['accessToken'] = accessToken;
+    if (platform === 'bluesky') {
+      merged['accessJwt'] = accessToken;
+    } else if (platform === 'x') {
+      merged['bearerToken'] = accessToken;
+    }
+  }
+
+  if (refreshToken) {
+    merged['refreshToken'] = refreshToken;
+    if (platform === 'bluesky') {
+      merged['refreshJwt'] = refreshToken;
+    }
+  }
+
+  return merged;
+}
+
+/**
+ * Reads decrypted OAuth tokens for a channel connection via the
+ * service-role-only `syndication.read_channel_secrets` Supabase Vault RPC.
+ * Never logs plaintext secret values.
+ */
+export async function readChannelSecrets(
+  db: SyndicationDbClient,
+  connectionId: string,
+): Promise<ChannelSecretRecord | null> {
+  const { data, error } = await db.rpc('read_channel_secrets', {
+    p_connection_id: connectionId,
+  });
+
+  if (error) {
+    logger.error('Failed to read channel secrets from Vault RPC', {
+      connectionId,
+      error: error.message,
+    });
+    throw new Error(`Database error in readChannelSecrets: ${error.message}`);
+  }
+
+  if (!data) {
+    return null;
+  }
+
+  const row = Array.isArray(data) ? data[0] : data;
+  return (row as ChannelSecretRecord | undefined) ?? null;
+}
+
+/**
+ * Upserts OAuth tokens into Supabase Vault via the service-role-only
+ * `syndication.upsert_channel_secrets` RPC. Never logs plaintext secret values.
+ */
+export async function upsertChannelSecrets(
+  db: SyndicationDbClient,
+  params: UpsertChannelSecretsParams,
+): Promise<UpsertChannelSecretsResult> {
+  const rpcArgs: Record<string, unknown> = {
+    p_connection_id: params.connectionId,
+  };
+  if (params.accessToken !== undefined) rpcArgs['p_access_token'] = params.accessToken;
+  if (params.refreshToken !== undefined) rpcArgs['p_refresh_token'] = params.refreshToken;
+  if (params.tokenExpiresAt !== undefined) rpcArgs['p_token_expires_at'] = params.tokenExpiresAt;
+  if (params.status !== undefined) rpcArgs['p_status'] = params.status;
+  if (params.expectedTokenExpiresAt !== undefined && params.expectedTokenExpiresAt !== null) {
+    rpcArgs['p_expected_token_expires_at'] = params.expectedTokenExpiresAt;
+  }
+  if (params.expectedUpdatedAt !== undefined && params.expectedUpdatedAt !== null) {
+    rpcArgs['p_expected_updated_at'] = params.expectedUpdatedAt;
+  }
+
+  const { data, error } = await db.rpc('upsert_channel_secrets', rpcArgs);
+
+  if (error) {
+    logger.error('Failed to upsert channel secrets via Vault RPC', {
+      connectionId: params.connectionId,
+      error: error.message,
+    });
+    throw new Error(`Database error in upsertChannelSecrets: ${error.message}`);
+  }
+
+  return data as UpsertChannelSecretsResult;
+}
+
+/**
+ * Queries a single channel connection record (including Vault secret IDs) scoped strictly to tenant and ID.
  */
 export async function getChannelConnectionById(
   db: SyndicationDbClient,
@@ -198,6 +348,8 @@ export async function getChannelConnectionById(
 ): Promise<
   (ChannelConnection & {
     account_urn?: string | null;
+    access_token_secret_id?: string | null;
+    refresh_token_secret_id?: string | null;
     encrypted_credentials?: Record<string, unknown> | null;
     metadata?: Record<string, unknown> | null;
   }) | null
@@ -205,7 +357,7 @@ export async function getChannelConnectionById(
   const { data, error } = await db
     .from('channel_connections')
     .select(
-      'id, tenant_id, platform, account_handle, account_urn, status, token_expires_at, encrypted_credentials, metadata',
+      'id, tenant_id, platform, account_handle, account_urn, status, token_expires_at, access_token_secret_id, refresh_token_secret_id, encrypted_credentials, metadata',
     )
     .eq('tenant_id', tenantId)
     .eq('id', connectionId)
@@ -538,4 +690,171 @@ export async function syncPublicationPostStatus(
   throw new Error(
     `Failed to converge publication_posts status for post ${postId} after ${MAX_POST_STATUS_SYNC_ATTEMPTS} attempts`,
   );
+}
+
+/**
+ * Queries scheduled_at timestamps for queued/draft/publishing posts in a tenant
+ * so the cadence slotter avoids colliding slots.
+ */
+export async function getScheduledPostTimestamps(
+  db: SyndicationDbClient,
+  tenantId: string,
+  fromIso?: string,
+): Promise<string[]> {
+  let query = db
+    .from('publication_posts')
+    .select('scheduled_at')
+    .eq('tenant_id', tenantId)
+    .not('scheduled_at', 'is', null);
+
+  if (fromIso) {
+    query = query.gte('scheduled_at', fromIso);
+  }
+
+  const { data, error } = await query;
+  if (error) {
+    logger.error('Failed to query scheduled publication post timestamps', {
+      tenantId,
+      error: error.message,
+    });
+    throw new Error(`Database error in getScheduledPostTimestamps: ${error.message}`);
+  }
+
+  return ((data ?? []) as Array<{ scheduled_at?: string | null }>)
+    .map((row) => row.scheduled_at)
+    .filter((ts): ts is string => typeof ts === 'string' && ts.length > 0);
+}
+
+/**
+ * Halts a publication post due to a pre-broadcast Trust Score gate failure,
+ * setting `status = 'trust_halted'` and recording the exact trust-pillar reason
+ * in `error_log`.
+ */
+export async function haltPublicationPostForTrust(
+  db: SyndicationDbClient,
+  tenantId: string,
+  postId: string,
+  errorLog: string,
+): Promise<void> {
+  const { error } = await db
+    .from('publication_posts')
+    .update({
+      status: 'trust_halted',
+      error_log: errorLog,
+    })
+    .eq('id', postId)
+    .eq('tenant_id', tenantId);
+
+  if (error) {
+    logger.error('Failed to halt publication post for trust gate failure', {
+      tenantId,
+      postId,
+      error: error.message,
+    });
+    throw new Error(`Database error in haltPublicationPostForTrust: ${error.message}`);
+  }
+}
+
+/**
+ * Atomically halts a publication post (`status = 'trust_halted'`, `error_log`)
+ * and marks the triggering channel dispatch `skipped`.
+ * Uses the `syndication.halt_post_for_trust` RPC when available so both writes
+ * commit or roll back together; verifies matched rows otherwise.
+ */
+export async function haltPostForTrustAtomic(
+  db: SyndicationDbClient,
+  params: {
+    dispatchId: string;
+    tenantId: string;
+    postId: string;
+    idempotencyKey: string;
+    attempt: number;
+    errorLog: string;
+  },
+): Promise<boolean> {
+  if (typeof db.rpc === 'function') {
+    const { data, error } = await db.rpc('halt_post_for_trust', {
+      p_tenant_id: params.tenantId,
+      p_post_id: params.postId,
+      p_idempotency_key: params.idempotencyKey,
+      p_attempt: params.attempt,
+      p_error_log: params.errorLog,
+    });
+
+    if (error) {
+      logger.error('Atomic halt_post_for_trust RPC failed', {
+        tenantId: params.tenantId,
+        postId: params.postId,
+        dispatchId: params.dispatchId,
+        error: error.message,
+      });
+      throw new Error(`Database error in haltPostForTrustAtomic: ${error.message}`);
+    }
+
+    return Boolean((data as { halted?: boolean } | null)?.halted);
+  }
+
+  await haltPublicationPostForTrust(db, params.tenantId, params.postId, params.errorLog);
+  return updateChannelDispatch(db, {
+    dispatchId: params.dispatchId,
+    tenantId: params.tenantId,
+    idempotencyKey: params.idempotencyKey,
+    status: 'skipped',
+    attempt: params.attempt,
+    errorMessage: params.errorLog,
+  });
+}
+
+/**
+ * Queries queued publication posts whose `scheduled_at` is due on or before `cutoffIso`.
+ */
+export async function getDueScheduledPosts(
+  db: SyndicationDbClient,
+  cutoffIso: string,
+): Promise<PublicationPost[]> {
+  const { data, error } = await db
+    .from('publication_posts')
+    .select('*')
+    .eq('status', 'queued')
+    .not('scheduled_at', 'is', null)
+    .lte('scheduled_at', cutoffIso);
+
+  if (error) {
+    logger.error('Failed to query due scheduled publication posts', {
+      cutoffIso,
+      error: error.message,
+    });
+    throw new Error(`Database error in getDueScheduledPosts: ${error.message}`);
+  }
+
+  return (data ?? []) as PublicationPost[];
+}
+
+/**
+ * Marks a queued publication post as `publishing` after its due dispatches are
+ * accepted by `SYNDICATION_QUEUE` (CAS on `status = 'queued'`).
+ */
+export async function markScheduledPostEnqueued(
+  db: SyndicationDbClient,
+  tenantId: string,
+  postId: string,
+): Promise<boolean> {
+  const { data, error } = await db
+    .from('publication_posts')
+    .update({ status: 'publishing' })
+    .eq('id', postId)
+    .eq('tenant_id', tenantId)
+    .eq('status', 'queued')
+    .select('id');
+
+  if (error) {
+    logger.error('Failed to mark scheduled post enqueued', {
+      tenantId,
+      postId,
+      error: error.message,
+    });
+    throw new Error(`Database error in markScheduledPostEnqueued: ${error.message}`);
+  }
+
+  return Array.isArray(data) && data.length > 0;
 }

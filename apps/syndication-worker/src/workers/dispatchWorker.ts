@@ -6,10 +6,15 @@ import { LinkedInAdapter } from '../adapters/linkedin.js';
 import { XTwitterAdapter } from '../adapters/xTwitter.js';
 import { MetaGraphAdapter } from '../adapters/metaGraph.js';
 import { logger } from '../lib/logger.js';
+import { LinksClient } from '../lib/linksClient.js';
+import { evaluateAndPrepareDispatchLink } from '../services/linkTrustGate.js';
 import {
+  applyVaultTokensToCredentials,
   getChannelConnectionById,
   getChannelDispatch,
   getSyndicationDbClient,
+  haltPostForTrustAtomic,
+  readChannelSecrets,
   syncPublicationPostStatus,
   updateChannelDispatch,
   type SyndicationDbClient,
@@ -44,6 +49,8 @@ export function createDefaultAdapters(): AdapterRegistry {
 export interface ProcessDispatchDeps {
   adapters?: AdapterRegistry;
   db?: SyndicationDbClient;
+  linksClient?: LinksClient;
+  trustScoreThreshold?: number;
   now?: () => number;
   allowMockMode?: boolean;
   resolveCredentials?: (job: ChannelDispatchJob) => Promise<Record<string, unknown> | null>;
@@ -89,15 +96,48 @@ async function resolveJobCredentials(
     };
   }
 
-  const rawCreds = connection.encrypted_credentials ?? {};
-  if (Object.keys(rawCreds).length === 0) {
+  const hasVaultSecret = Boolean(
+    connection.access_token_secret_id || connection.refresh_token_secret_id,
+  );
+  let credentials: Record<string, unknown> = { ...(connection.encrypted_credentials ?? {}) };
+
+  if (hasVaultSecret) {
+    if (typeof deps.db.rpc !== 'function') {
+      return {
+        credentials: null,
+        error: `Vault RPC unavailable for channel connection ${job.channel_connection_id}`,
+      };
+    }
+
+    const vaultRow = await readChannelSecrets(deps.db, job.channel_connection_id);
+    if (!vaultRow || vaultRow.tenant_id !== job.tenant_id) {
+      return {
+        credentials: null,
+        error: `Vault secrets not found for channel connection ${job.channel_connection_id} and tenant ${job.tenant_id}`,
+      };
+    }
+
+    if (!vaultRow.access_token && !vaultRow.refresh_token) {
+      return {
+        credentials: null,
+        error: `Channel connection ${job.channel_connection_id} (${job.platform}) has empty Vault secrets`,
+      };
+    }
+
+    credentials = applyVaultTokensToCredentials(
+      job.platform,
+      credentials,
+      vaultRow.access_token,
+      vaultRow.refresh_token,
+    );
+  }
+
+  if (Object.keys(credentials).length === 0) {
     return {
       credentials: null,
       error: `Channel connection ${job.channel_connection_id} (${job.platform}) has no stored credentials`,
     };
   }
-
-  const credentials: Record<string, unknown> = { ...rawCreds };
   if (connection.account_handle && credentials['accountHandle'] === undefined) {
     credentials['accountHandle'] = connection.account_handle;
   }
@@ -322,7 +362,133 @@ export async function processDispatchBatch(
       continue;
     }
 
-    // 3. Resolve per-tenant, per-channel credentials before dispatch
+    // 3. Pre-broadcast @digitalcanopy/links Trust Score gate & channel shortlink injection
+    // Runs BEFORE loading/decrypting Vault credentials so low-trust URLs never touch secrets.
+    let dispatchText = job.payload.text;
+    let dispatchLinkUrl = job.payload.linkUrl;
+    let dispatchThreadChunks = job.payload.threadChunks;
+    const canonicalUrl = job.payload.canonicalUrl ?? job.payload.linkUrl;
+
+    if (deps.linksClient && canonicalUrl) {
+      const gateResult = await evaluateAndPrepareDispatchLink({
+        platform: job.platform,
+        canonicalUrl,
+        currentText: dispatchText,
+        currentLinkUrl: dispatchLinkUrl,
+        currentThreadChunks: dispatchThreadChunks,
+        postId: job.post_id,
+        tenantId: job.tenant_id,
+        title: job.payload.title,
+        threshold: deps.trustScoreThreshold,
+        linksClient: deps.linksClient,
+      });
+
+      if (!gateResult.allowed) {
+        if (gateResult.transient) {
+          logger.warn('Trust check temporarily unavailable; retrying dispatch before external broadcast', {
+            dispatchId: job.dispatch_id,
+            postId: job.post_id,
+            platform: job.platform,
+            reason: gateResult.reason,
+          });
+          message.retry({ delaySeconds: 30 });
+          outcomes.push({
+            dispatchId: job.dispatch_id,
+            platform: job.platform,
+            channelConnectionId: job.channel_connection_id,
+            action: 'retried',
+            result: {
+              success: false,
+              retryable: true,
+              error: gateResult.reason,
+            },
+          });
+          continue;
+        }
+
+        logger.error('Halting dispatch due to pre-broadcast Trust Score gate failure', {
+          dispatchId: job.dispatch_id,
+          postId: job.post_id,
+          platform: job.platform,
+          reason: gateResult.reason,
+        });
+
+        if (deps.db) {
+          let haltedDurably = false;
+          try {
+            haltedDurably = await haltPostForTrustAtomic(deps.db, {
+              dispatchId: job.dispatch_id,
+              tenantId: job.tenant_id,
+              postId: job.post_id,
+              idempotencyKey: job.idempotency_key,
+              attempt: currentAttempt,
+              errorLog: gateResult.reason,
+            });
+          } catch (dbErr) {
+            const errorMsg = dbErr instanceof Error ? dbErr.message : String(dbErr);
+            logger.error('Failed to persist trust_halted status in DB; retrying without calling adapter', {
+              dispatchId: job.dispatch_id,
+              postId: job.post_id,
+              error: errorMsg,
+            });
+            message.retry({ delaySeconds: 15 });
+            outcomes.push({
+              dispatchId: job.dispatch_id,
+              platform: job.platform,
+              channelConnectionId: job.channel_connection_id,
+              action: 'retried',
+              result: {
+                success: false,
+                retryable: true,
+                error: `Failed to persist trust halt: ${errorMsg}`,
+              },
+            });
+            continue;
+          }
+
+          if (!haltedDurably) {
+            logger.warn('Trust halt did not update dispatch row; retrying without calling adapter', {
+              dispatchId: job.dispatch_id,
+              postId: job.post_id,
+              idempotencyKey: job.idempotency_key,
+            });
+            message.retry({ delaySeconds: 15 });
+            outcomes.push({
+              dispatchId: job.dispatch_id,
+              platform: job.platform,
+              channelConnectionId: job.channel_connection_id,
+              action: 'retried',
+              result: {
+                success: false,
+                retryable: true,
+                error: 'Trust halt did not match dispatch row',
+              },
+            });
+            continue;
+          }
+        }
+
+        message.ack();
+        outcomes.push({
+          dispatchId: job.dispatch_id,
+          platform: job.platform,
+          channelConnectionId: job.channel_connection_id,
+          action: 'failed',
+          result: {
+            success: false,
+            retryable: false,
+            error: gateResult.reason,
+          },
+        });
+        continue;
+      }
+
+      dispatchText = gateResult.text;
+      dispatchLinkUrl = gateResult.linkUrl;
+      dispatchThreadChunks = gateResult.threadChunks;
+    }
+
+    // 4. Resolve per-tenant, per-channel credentials before dispatch
     let credentials: Record<string, unknown> | undefined;
     if (deps.resolveCredentials || (deps.db && !deps.allowMockMode)) {
       let resolved: { credentials: Record<string, unknown> | null; error?: string };
@@ -417,10 +583,10 @@ export async function processDispatchBatch(
       postId: job.post_id,
       connectionId: job.channel_connection_id,
       platform: job.platform,
-      text: job.payload.text,
-      linkUrl: job.payload.linkUrl,
+      text: dispatchText,
+      linkUrl: dispatchLinkUrl,
       mediaUrls: job.payload.mediaUrls,
-      threadChunks: job.payload.threadChunks,
+      threadChunks: dispatchThreadChunks,
       credentials,
       allowMock: deps.allowMockMode,
     });
@@ -591,9 +757,15 @@ export async function handleQueueBatch(
   const db = env.SUPABASE_URL && env.SUPABASE_SERVICE_ROLE_KEY
     ? getSyndicationDbClient(env)
     : undefined;
+  const parsedThreshold = env.TRUST_SCORE_THRESHOLD ? Number(env.TRUST_SCORE_THRESHOLD) : undefined;
+  const trustGateEnabled = env.LINKS_TRUST_GATE_ENABLED !== 'false';
+  const linksClient = trustGateEnabled && env.LINKS_API_URL ? new LinksClient(env) : undefined;
 
   return processDispatchBatch(batch.messages, {
     db,
+    linksClient,
+    trustScoreThreshold:
+      parsedThreshold !== undefined && !Number.isNaN(parsedThreshold) ? parsedThreshold : undefined,
     onChannelAuthFailure: async (job) => {
       if (!db) return;
       const { error } = await db

@@ -179,6 +179,9 @@ describe('rssPollerWorker', () => {
             return {
               select: () => ({
                 eq: () => ({
+                  not: () => ({
+                    gte: async () => ({ data: [], error: null }),
+                  }),
                   eq: () => ({
                     eq: () => ({
                       maybeSingle: async () => ({ data: null, error: null }),
@@ -274,6 +277,7 @@ describe('rssPollerWorker', () => {
         db: mockDb,
         fetch: mockFetch,
         linksClient: mockLinksClient,
+        now: () => new Date('2026-01-05T17:55:00.000Z'),
       });
 
       expect(summary.feedsPolled).toBe(1);
@@ -331,6 +335,9 @@ describe('rssPollerWorker', () => {
             return {
               select: () => ({
                 eq: () => ({
+                  not: () => ({
+                    gte: async () => ({ data: [], error: null }),
+                  }),
                   eq: () => ({
                     eq: () => ({
                       maybeSingle: async () => ({ data: null, error: null }),
@@ -412,6 +419,7 @@ describe('rssPollerWorker', () => {
         db: mockDb,
         fetch: mockFetch,
         linksClient: failingLinksClient,
+        now: () => new Date('2026-01-05T17:55:00.000Z'),
       });
 
       expect(summary.itemsProcessed).toBe(1);
@@ -455,6 +463,9 @@ describe('rssPollerWorker', () => {
             return {
               select: () => ({
                 eq: () => ({
+                  not: () => ({
+                    gte: async () => ({ data: [], error: null }),
+                  }),
                   eq: () => ({
                     eq: () => ({
                       maybeSingle: async () => ({
@@ -558,6 +569,7 @@ describe('rssPollerWorker', () => {
         db: mockDb,
         fetch: mockFetch,
         linksClient: mockLinksClient,
+        now: () => new Date('2026-01-05T17:55:00.000Z'),
       });
 
       expect(summary.itemsProcessed).toBe(1);
@@ -600,6 +612,9 @@ describe('rssPollerWorker', () => {
             return {
               select: () => ({
                 eq: () => ({
+                  not: () => ({
+                    gte: async () => ({ data: [], error: null }),
+                  }),
                   eq: () => ({
                     eq: () => ({
                       maybeSingle: async () => ({
@@ -678,6 +693,7 @@ describe('rssPollerWorker', () => {
           db: mockDb,
           fetch: vi.fn().mockResolvedValue(new Response(xml, { status: 200 })),
           linksClient: { createShortLink: vi.fn().mockResolvedValue(null) } as unknown as LinksClient,
+          now: () => new Date('2026-01-05T17:55:00.000Z'),
         },
       );
 
@@ -720,6 +736,9 @@ describe('rssPollerWorker', () => {
             return {
               select: () => ({
                 eq: () => ({
+                  not: () => ({
+                    gte: async () => ({ data: [], error: null }),
+                  }),
                   eq: () => ({
                     eq: () => ({
                       maybeSingle: async () => ({
@@ -780,6 +799,7 @@ describe('rssPollerWorker', () => {
           db: mockDb,
           fetch: vi.fn().mockResolvedValue(new Response(xml, { status: 200 })),
           linksClient: { createShortLink: vi.fn().mockResolvedValue(null) } as unknown as LinksClient,
+          now: () => new Date('2026-01-05T17:55:00.000Z'),
         },
       );
 

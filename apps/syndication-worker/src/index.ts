@@ -5,6 +5,7 @@ import { handleTrackerWebhook } from './routes/trackerWebhook.js';
 import { handleQueueBatch } from './workers/dispatchWorker.js';
 import { handleRssCron } from './workers/rssPollerWorker.js';
 import { handleTokenRefreshCron } from './workers/tokenRefreshWorker.js';
+import { enqueueDueScheduledDispatches } from './services/dueDispatchScheduler.js';
 import { logger } from './lib/logger.js';
 
 const worker: ExportedHandler<WorkerEnv, ChannelDispatchJob> = {
@@ -38,7 +39,10 @@ const worker: ExportedHandler<WorkerEnv, ChannelDispatchJob> = {
     const isDailyRefreshSlot =
       scheduledDate.getUTCHours() === 6 && scheduledDate.getUTCMinutes() === 0;
 
-    const tasks: Promise<unknown>[] = [handleRssCron(env)];
+    const tasks: Promise<unknown>[] = [
+      handleRssCron(env),
+      enqueueDueScheduledDispatches(env),
+    ];
     if (isDailyRefreshSlot) {
       logger.info('Skipping 30-minute token refresh during 06:00 UTC daily refresh slot');
     } else {

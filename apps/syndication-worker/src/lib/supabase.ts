@@ -188,8 +188,145 @@ export async function createPublicationPost(
   return data as PublicationPost;
 }
 
+export interface ChannelSecretRecord {
+  connection_id: string;
+  tenant_id: string;
+  platform: SocialPlatform;
+  account_handle: string;
+  account_urn?: string | null;
+  status: string;
+  token_expires_at: string | null;
+  updated_at?: string | null;
+  access_token: string | null;
+  refresh_token: string | null;
+  access_token_secret_id: string | null;
+  refresh_token_secret_id: string | null;
+}
+
+export interface UpsertChannelSecretsParams {
+  connectionId: string;
+  accessToken?: string;
+  refreshToken?: string;
+  tokenExpiresAt?: string;
+  status?: 'active' | 'expired' | 'revoked' | 'error';
+  expectedTokenExpiresAt?: string | null;
+  expectedUpdatedAt?: string | null;
+}
+
+export interface UpsertChannelSecretsResult {
+  updated: boolean;
+  reason?: string;
+  connection_id: string;
+  access_token_secret_id?: string | null;
+  refresh_token_secret_id?: string | null;
+  token_expires_at?: string | null;
+  status?: string;
+}
+
 /**
- * Queries a single channel connection record (including credentials) scoped strictly to tenant and ID.
+ * Merges decrypted Supabase Vault tokens into the credential shape expected by
+ * each platform adapter and OAuth refresh handler without persisting plaintext.
+ */
+export function applyVaultTokensToCredentials(
+  platform: SocialPlatform,
+  baseCredentials: Record<string, unknown>,
+  accessToken?: string | null,
+  refreshToken?: string | null,
+): Record<string, unknown> {
+  const merged: Record<string, unknown> = { ...baseCredentials };
+
+  if (accessToken) {
+    merged['accessToken'] = accessToken;
+    if (platform === 'bluesky') {
+      merged['accessJwt'] = accessToken;
+    } else if (platform === 'x') {
+      merged['bearerToken'] = accessToken;
+    } else if (platform === 'meta') {
+      if (!merged['pageAccessToken']) {
+        merged['pageAccessToken'] = accessToken;
+      }
+      if (!merged['userAccessToken']) {
+        merged['userAccessToken'] = accessToken;
+      }
+    }
+  }
+
+  if (refreshToken) {
+    merged['refreshToken'] = refreshToken;
+    if (platform === 'bluesky') {
+      merged['refreshJwt'] = refreshToken;
+    }
+  }
+
+  return merged;
+}
+
+/**
+ * Reads decrypted OAuth tokens for a channel connection via the
+ * service-role-only `syndication.read_channel_secrets` Supabase Vault RPC.
+ * Never logs plaintext secret values.
+ */
+export async function readChannelSecrets(
+  db: SyndicationDbClient,
+  connectionId: string,
+): Promise<ChannelSecretRecord | null> {
+  const { data, error } = await db.rpc('read_channel_secrets', {
+    p_connection_id: connectionId,
+  });
+
+  if (error) {
+    logger.error('Failed to read channel secrets from Vault RPC', {
+      connectionId,
+      error: error.message,
+    });
+    throw new Error(`Database error in readChannelSecrets: ${error.message}`);
+  }
+
+  if (!data) {
+    return null;
+  }
+
+  const row = Array.isArray(data) ? data[0] : data;
+  return (row as ChannelSecretRecord | undefined) ?? null;
+}
+
+/**
+ * Upserts OAuth tokens into Supabase Vault via the service-role-only
+ * `syndication.upsert_channel_secrets` RPC. Never logs plaintext secret values.
+ */
+export async function upsertChannelSecrets(
+  db: SyndicationDbClient,
+  params: UpsertChannelSecretsParams,
+): Promise<UpsertChannelSecretsResult> {
+  const rpcArgs: Record<string, unknown> = {
+    p_connection_id: params.connectionId,
+  };
+  if (params.accessToken !== undefined) rpcArgs['p_access_token'] = params.accessToken;
+  if (params.refreshToken !== undefined) rpcArgs['p_refresh_token'] = params.refreshToken;
+  if (params.tokenExpiresAt !== undefined) rpcArgs['p_token_expires_at'] = params.tokenExpiresAt;
+  if (params.status !== undefined) rpcArgs['p_status'] = params.status;
+  if (params.expectedTokenExpiresAt !== undefined && params.expectedTokenExpiresAt !== null) {
+    rpcArgs['p_expected_token_expires_at'] = params.expectedTokenExpiresAt;
+  }
+  if (params.expectedUpdatedAt !== undefined && params.expectedUpdatedAt !== null) {
+    rpcArgs['p_expected_updated_at'] = params.expectedUpdatedAt;
+  }
+
+  const { data, error } = await db.rpc('upsert_channel_secrets', rpcArgs);
+
+  if (error) {
+    logger.error('Failed to upsert channel secrets via Vault RPC', {
+      connectionId: params.connectionId,
+      error: error.message,
+    });
+    throw new Error(`Database error in upsertChannelSecrets: ${error.message}`);
+  }
+
+  return data as UpsertChannelSecretsResult;
+}
+
+/**
+ * Queries a single channel connection record (including Vault secret IDs) scoped strictly to tenant and ID.
  */
 export async function getChannelConnectionById(
   db: SyndicationDbClient,
@@ -198,6 +335,8 @@ export async function getChannelConnectionById(
 ): Promise<
   (ChannelConnection & {
     account_urn?: string | null;
+    access_token_secret_id?: string | null;
+    refresh_token_secret_id?: string | null;
     encrypted_credentials?: Record<string, unknown> | null;
     metadata?: Record<string, unknown> | null;
   }) | null
@@ -205,7 +344,7 @@ export async function getChannelConnectionById(
   const { data, error } = await db
     .from('channel_connections')
     .select(
-      'id, tenant_id, platform, account_handle, account_urn, status, token_expires_at, encrypted_credentials, metadata',
+      'id, tenant_id, platform, account_handle, account_urn, status, token_expires_at, access_token_secret_id, refresh_token_secret_id, encrypted_credentials, metadata',
     )
     .eq('tenant_id', tenantId)
     .eq('id', connectionId)

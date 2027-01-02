@@ -7,9 +7,11 @@ import { XTwitterAdapter } from '../adapters/xTwitter.js';
 import { MetaGraphAdapter } from '../adapters/metaGraph.js';
 import { logger } from '../lib/logger.js';
 import {
+  applyVaultTokensToCredentials,
   getChannelConnectionById,
   getChannelDispatch,
   getSyndicationDbClient,
+  readChannelSecrets,
   syncPublicationPostStatus,
   updateChannelDispatch,
   type SyndicationDbClient,
@@ -89,15 +91,48 @@ async function resolveJobCredentials(
     };
   }
 
-  const rawCreds = connection.encrypted_credentials ?? {};
-  if (Object.keys(rawCreds).length === 0) {
+  const hasVaultSecret = Boolean(
+    connection.access_token_secret_id || connection.refresh_token_secret_id,
+  );
+  let credentials: Record<string, unknown> = { ...(connection.encrypted_credentials ?? {}) };
+
+  if (hasVaultSecret) {
+    if (typeof deps.db.rpc !== 'function') {
+      return {
+        credentials: null,
+        error: `Vault RPC unavailable for channel connection ${job.channel_connection_id}`,
+      };
+    }
+
+    const vaultRow = await readChannelSecrets(deps.db, job.channel_connection_id);
+    if (!vaultRow || vaultRow.tenant_id !== job.tenant_id) {
+      return {
+        credentials: null,
+        error: `Vault secrets not found for channel connection ${job.channel_connection_id} and tenant ${job.tenant_id}`,
+      };
+    }
+
+    if (!vaultRow.access_token && !vaultRow.refresh_token) {
+      return {
+        credentials: null,
+        error: `Channel connection ${job.channel_connection_id} (${job.platform}) has empty Vault secrets`,
+      };
+    }
+
+    credentials = applyVaultTokensToCredentials(
+      job.platform,
+      credentials,
+      vaultRow.access_token,
+      vaultRow.refresh_token,
+    );
+  }
+
+  if (Object.keys(credentials).length === 0) {
     return {
       credentials: null,
       error: `Channel connection ${job.channel_connection_id} (${job.platform}) has no stored credentials`,
     };
   }
-
-  const credentials: Record<string, unknown> = { ...rawCreds };
   if (connection.account_handle && credentials['accountHandle'] === undefined) {
     credentials['accountHandle'] = connection.account_handle;
   }

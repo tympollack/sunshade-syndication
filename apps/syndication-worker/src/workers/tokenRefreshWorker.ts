@@ -1,7 +1,13 @@
 import type { SocialPlatform } from '@digitalcanopy/syndication-core';
 import type { WorkerEnv } from '../types.js';
 import { logger } from '../lib/logger.js';
-import { getSyndicationDbClient, type SyndicationDbClient } from '../lib/supabase.js';
+import {
+  applyVaultTokensToCredentials,
+  getSyndicationDbClient,
+  readChannelSecrets,
+  upsertChannelSecrets,
+  type SyndicationDbClient,
+} from '../lib/supabase.js';
 
 export const OAUTH_EXPIRY_HORIZON_MS = 7 * 24 * 60 * 60 * 1000; // 7 days default
 export const SHORT_LIVED_HORIZON_MS = 2 * 60 * 60 * 1000; // 2 hours for X / Bluesky
@@ -15,6 +21,8 @@ export interface ChannelConnectionRecord {
   status: string;
   token_expires_at: string | null;
   updated_at?: string | null;
+  access_token_secret_id?: string | null;
+  refresh_token_secret_id?: string | null;
   encrypted_credentials?: Record<string, unknown>;
   metadata?: Record<string, unknown>;
 }
@@ -445,7 +453,7 @@ export async function handleTokenRefreshCron(
   // Query active channel connections expiring on or before the horizon
   const { data, error } = await db
     .from('channel_connections')
-    .select('id, tenant_id, platform, account_handle, account_urn, status, token_expires_at, updated_at, encrypted_credentials, metadata')
+    .select('id, tenant_id, platform, account_handle, account_urn, status, token_expires_at, updated_at, access_token_secret_id, refresh_token_secret_id, encrypted_credentials, metadata')
     .eq('status', 'active')
     .not('token_expires_at', 'is', null)
     .lte('token_expires_at', cutoffIso);
@@ -464,7 +472,38 @@ export async function handleTokenRefreshCron(
   });
 
   for (const conn of expiringConnections) {
-    const creds = conn.encrypted_credentials ?? {};
+    let creds: Record<string, unknown> = { ...(conn.encrypted_credentials ?? {}) };
+    const hasVaultSecret = Boolean(conn.access_token_secret_id || conn.refresh_token_secret_id);
+
+    if (hasVaultSecret && typeof db.rpc === 'function') {
+      try {
+        const vaultRow = await readChannelSecrets(db, conn.id);
+        if (!vaultRow || vaultRow.tenant_id !== conn.tenant_id) {
+          summary.skipped += 1;
+          logger.warn('Skipping channel connection refresh: Vault secret record missing or tenant mismatch', {
+            connectionId: conn.id,
+            platform: conn.platform,
+            accountHandle: conn.account_handle,
+          });
+          continue;
+        }
+        creds = applyVaultTokensToCredentials(
+          conn.platform,
+          creds,
+          vaultRow.access_token,
+          vaultRow.refresh_token,
+        );
+      } catch (vaultErr) {
+        summary.failed += 1;
+        logger.error('Failed to load Vault secrets during token refresh', {
+          connectionId: conn.id,
+          platform: conn.platform,
+          error: vaultErr instanceof Error ? vaultErr.message : String(vaultErr),
+        });
+        continue;
+      }
+    }
+
     if (Object.keys(creds).length === 0) {
       summary.skipped += 1;
       logger.warn('Skipping channel connection refresh: no credentials stored in record', {
@@ -478,6 +517,49 @@ export async function handleTokenRefreshCron(
     const refreshResult = await dispatchTokenRefresh(conn.platform, creds, fetchFn);
 
     if (refreshResult.success && refreshResult.accessToken && refreshResult.tokenExpiresAt) {
+      if (typeof db.rpc === 'function') {
+        try {
+          const accessTokenToStore =
+            conn.platform === 'meta' && refreshResult.pageAccessToken
+              ? refreshResult.pageAccessToken
+              : refreshResult.accessToken;
+          const rpcResult = await upsertChannelSecrets(db, {
+            connectionId: conn.id,
+            accessToken: accessTokenToStore,
+            refreshToken: refreshResult.refreshToken,
+            tokenExpiresAt: refreshResult.tokenExpiresAt,
+            status: 'active',
+            expectedTokenExpiresAt: conn.token_expires_at,
+            expectedUpdatedAt: conn.updated_at,
+          });
+          if (!rpcResult?.updated) {
+            summary.skipped += 1;
+            logger.info('Skipped saving refreshed Vault credentials because connection changed concurrently', {
+              connectionId: conn.id,
+              platform: conn.platform,
+              accountHandle: conn.account_handle,
+              reason: rpcResult?.reason,
+            });
+          } else {
+            summary.refreshed += 1;
+            logger.info('Successfully refreshed OAuth token in Supabase Vault', {
+              connectionId: conn.id,
+              platform: conn.platform,
+              accountHandle: conn.account_handle,
+              newTokenExpiresAt: refreshResult.tokenExpiresAt,
+            });
+          }
+        } catch (rpcErr) {
+          summary.failed += 1;
+          logger.error('Failed to persist refreshed credentials via Vault RPC', {
+            connectionId: conn.id,
+            platform: conn.platform,
+            error: rpcErr instanceof Error ? rpcErr.message : String(rpcErr),
+          });
+        }
+        continue;
+      }
+
       const updatedCredentials = buildUpdatedCredentials(conn.platform, creds, refreshResult);
 
       let updateQuery = db
@@ -527,6 +609,41 @@ export async function handleTokenRefreshCron(
     }
 
     if (refreshResult.isPermanentAuthFailure) {
+      if (typeof db.rpc === 'function' && hasVaultSecret) {
+        try {
+          const rpcResult = await upsertChannelSecrets(db, {
+            connectionId: conn.id,
+            status: 'expired',
+            expectedTokenExpiresAt: conn.token_expires_at,
+            expectedUpdatedAt: conn.updated_at,
+          });
+          if (!rpcResult?.updated) {
+            summary.skipped += 1;
+            logger.info('Skipped marking Vault connection expired because credentials changed concurrently', {
+              connectionId: conn.id,
+              platform: conn.platform,
+              accountHandle: conn.account_handle,
+              reason: rpcResult?.reason,
+            });
+          } else {
+            summary.expired += 1;
+            logger.warn('OAuth refresh token rejected permanently; marked connection expired', {
+              connectionId: conn.id,
+              platform: conn.platform,
+              accountHandle: conn.account_handle,
+              reason: refreshResult.error,
+            });
+          }
+        } catch (rpcErr) {
+          summary.failed += 1;
+          logger.error('Failed to mark Vault connection expired via RPC', {
+            connectionId: conn.id,
+            error: rpcErr instanceof Error ? rpcErr.message : String(rpcErr),
+          });
+        }
+        continue;
+      }
+
       let expireQuery = db
         .from('channel_connections')
         .update({ status: 'expired' })

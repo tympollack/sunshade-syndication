@@ -43,6 +43,7 @@ export const PublicationPostStatusSchema = z.enum([
   'published',
   'partial_failure',
   'failed',
+  'trust_halted',
 ]);
 export type PublicationPostStatus = z.infer<typeof PublicationPostStatusSchema>;
 
@@ -71,6 +72,7 @@ export const PublicationPostSchema = z.object({
   short_url: z.string().url().nullable().optional(),
   media_urls: z.array(z.string().url()).default([]),
   status: PublicationPostStatusSchema,
+  error_log: z.string().nullable().optional(),
   scheduled_at: z.string().datetime().nullable().optional(),
   published_at: z.string().datetime().nullable().optional(),
   created_at: z.string().datetime().optional(),
@@ -112,6 +114,8 @@ export type ChannelDispatchStatus = z.infer<typeof ChannelDispatchStatusSchema>;
 export const DispatchPayloadSchema = z.object({
   text: z.string().min(1),
   linkUrl: z.string().url().optional(),
+  canonicalUrl: z.string().url().optional(),
+  title: z.string().optional(),
   mediaUrls: z.array(z.string().url()).default([]),
   threadChunks: z.array(z.string().min(1)).optional(),
 });

@@ -6,11 +6,14 @@ import { LinkedInAdapter } from '../adapters/linkedin.js';
 import { XTwitterAdapter } from '../adapters/xTwitter.js';
 import { MetaGraphAdapter } from '../adapters/metaGraph.js';
 import { logger } from '../lib/logger.js';
+import { LinksClient } from '../lib/linksClient.js';
+import { evaluateAndPrepareDispatchLink } from '../services/linkTrustGate.js';
 import {
   applyVaultTokensToCredentials,
   getChannelConnectionById,
   getChannelDispatch,
   getSyndicationDbClient,
+  haltPublicationPostForTrust,
   readChannelSecrets,
   syncPublicationPostStatus,
   updateChannelDispatch,
@@ -46,6 +49,8 @@ export function createDefaultAdapters(): AdapterRegistry {
 export interface ProcessDispatchDeps {
   adapters?: AdapterRegistry;
   db?: SyndicationDbClient;
+  linksClient?: LinksClient;
+  trustScoreThreshold?: number;
   now?: () => number;
   allowMockMode?: boolean;
   resolveCredentials?: (job: ChannelDispatchJob) => Promise<Record<string, unknown> | null>;
@@ -357,7 +362,98 @@ export async function processDispatchBatch(
       continue;
     }
 
-    // 3. Resolve per-tenant, per-channel credentials before dispatch
+    // 3. Pre-broadcast @digitalcanopy/links Trust Score gate & channel shortlink injection
+    // Runs BEFORE loading/decrypting Vault credentials so low-trust URLs never touch secrets.
+    let dispatchText = job.payload.text;
+    let dispatchLinkUrl = job.payload.linkUrl;
+    let dispatchThreadChunks = job.payload.threadChunks;
+    const canonicalUrl = job.payload.canonicalUrl ?? job.payload.linkUrl;
+
+    if (deps.linksClient && canonicalUrl) {
+      const gateResult = await evaluateAndPrepareDispatchLink({
+        platform: job.platform,
+        canonicalUrl,
+        currentText: dispatchText,
+        currentLinkUrl: dispatchLinkUrl,
+        currentThreadChunks: dispatchThreadChunks,
+        postId: job.post_id,
+        tenantId: job.tenant_id,
+        title: job.payload.title,
+        threshold: deps.trustScoreThreshold,
+        linksClient: deps.linksClient,
+      });
+
+      if (!gateResult.allowed) {
+        if (gateResult.transient) {
+          logger.warn('Trust check temporarily unavailable; retrying dispatch before external broadcast', {
+            dispatchId: job.dispatch_id,
+            postId: job.post_id,
+            platform: job.platform,
+            reason: gateResult.reason,
+          });
+          message.retry({ delaySeconds: 30 });
+          outcomes.push({
+            dispatchId: job.dispatch_id,
+            platform: job.platform,
+            channelConnectionId: job.channel_connection_id,
+            action: 'retried',
+            result: {
+              success: false,
+              retryable: true,
+              error: gateResult.reason,
+            },
+          });
+          continue;
+        }
+
+        logger.error('Halting dispatch due to pre-broadcast Trust Score gate failure', {
+          dispatchId: job.dispatch_id,
+          postId: job.post_id,
+          platform: job.platform,
+          reason: gateResult.reason,
+        });
+
+        if (deps.db) {
+          try {
+            await haltPublicationPostForTrust(deps.db, job.tenant_id, job.post_id, gateResult.reason);
+            await updateChannelDispatch(deps.db, {
+              dispatchId: job.dispatch_id,
+              tenantId: job.tenant_id,
+              idempotencyKey: job.idempotency_key,
+              status: 'skipped',
+              attempt: currentAttempt,
+              errorMessage: gateResult.reason,
+            });
+          } catch (dbErr) {
+            logger.error('Failed to persist trust_halted status in DB', {
+              dispatchId: job.dispatch_id,
+              postId: job.post_id,
+              error: dbErr instanceof Error ? dbErr.message : String(dbErr),
+            });
+          }
+        }
+
+        message.ack();
+        outcomes.push({
+          dispatchId: job.dispatch_id,
+          platform: job.platform,
+          channelConnectionId: job.channel_connection_id,
+          action: 'failed',
+          result: {
+            success: false,
+            retryable: false,
+            error: gateResult.reason,
+          },
+        });
+        continue;
+      }
+
+      dispatchText = gateResult.text;
+      dispatchLinkUrl = gateResult.linkUrl;
+      dispatchThreadChunks = gateResult.threadChunks;
+    }
+
+    // 4. Resolve per-tenant, per-channel credentials before dispatch
     let credentials: Record<string, unknown> | undefined;
     if (deps.resolveCredentials || (deps.db && !deps.allowMockMode)) {
       let resolved: { credentials: Record<string, unknown> | null; error?: string };
@@ -452,10 +548,10 @@ export async function processDispatchBatch(
       postId: job.post_id,
       connectionId: job.channel_connection_id,
       platform: job.platform,
-      text: job.payload.text,
-      linkUrl: job.payload.linkUrl,
+      text: dispatchText,
+      linkUrl: dispatchLinkUrl,
       mediaUrls: job.payload.mediaUrls,
-      threadChunks: job.payload.threadChunks,
+      threadChunks: dispatchThreadChunks,
       credentials,
       allowMock: deps.allowMockMode,
     });
@@ -626,9 +722,15 @@ export async function handleQueueBatch(
   const db = env.SUPABASE_URL && env.SUPABASE_SERVICE_ROLE_KEY
     ? getSyndicationDbClient(env)
     : undefined;
+  const parsedThreshold = env.TRUST_SCORE_THRESHOLD ? Number(env.TRUST_SCORE_THRESHOLD) : undefined;
+  const trustGateEnabled = env.LINKS_TRUST_GATE_ENABLED !== 'false';
+  const linksClient = trustGateEnabled && env.LINKS_API_URL ? new LinksClient(env) : undefined;
 
   return processDispatchBatch(batch.messages, {
     db,
+    linksClient,
+    trustScoreThreshold:
+      parsedThreshold !== undefined && !Number.isNaN(parsedThreshold) ? parsedThreshold : undefined,
     onChannelAuthFailure: async (job) => {
       if (!db) return;
       const { error } = await db

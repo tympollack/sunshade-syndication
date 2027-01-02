@@ -678,3 +678,33 @@ export async function syncPublicationPostStatus(
     `Failed to converge publication_posts status for post ${postId} after ${MAX_POST_STATUS_SYNC_ATTEMPTS} attempts`,
   );
 }
+
+/**
+ * Halts a publication post due to a pre-broadcast Trust Score gate failure,
+ * setting `status = 'trust_halted'` and recording the exact trust-pillar reason
+ * in `error_log`.
+ */
+export async function haltPublicationPostForTrust(
+  db: SyndicationDbClient,
+  tenantId: string,
+  postId: string,
+  errorLog: string,
+): Promise<void> {
+  const { error } = await db
+    .from('publication_posts')
+    .update({
+      status: 'trust_halted',
+      error_log: errorLog,
+    })
+    .eq('id', postId)
+    .eq('tenant_id', tenantId);
+
+  if (error) {
+    logger.error('Failed to halt publication post for trust gate failure', {
+      tenantId,
+      postId,
+      error: error.message,
+    });
+    throw new Error(`Database error in haltPublicationPostForTrust: ${error.message}`);
+  }
+}

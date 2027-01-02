@@ -164,6 +164,7 @@ export async function createPublicationPost(
     short_url?: string;
     media_urls?: string[];
     status?: string;
+    scheduled_at?: string | null;
   },
 ): Promise<PublicationPost> {
   const { data, error } = await db
@@ -677,6 +678,39 @@ export async function syncPublicationPostStatus(
   throw new Error(
     `Failed to converge publication_posts status for post ${postId} after ${MAX_POST_STATUS_SYNC_ATTEMPTS} attempts`,
   );
+}
+
+/**
+ * Queries scheduled_at timestamps for queued/draft/publishing posts in a tenant
+ * so the cadence slotter avoids colliding slots.
+ */
+export async function getScheduledPostTimestamps(
+  db: SyndicationDbClient,
+  tenantId: string,
+  fromIso?: string,
+): Promise<string[]> {
+  let query = db
+    .from('publication_posts')
+    .select('scheduled_at')
+    .eq('tenant_id', tenantId)
+    .not('scheduled_at', 'is', null);
+
+  if (fromIso) {
+    query = query.gte('scheduled_at', fromIso);
+  }
+
+  const { data, error } = await query;
+  if (error) {
+    logger.error('Failed to query scheduled publication post timestamps', {
+      tenantId,
+      error: error.message,
+    });
+    throw new Error(`Database error in getScheduledPostTimestamps: ${error.message}`);
+  }
+
+  return ((data ?? []) as Array<{ scheduled_at?: string | null }>)
+    .map((row) => row.scheduled_at)
+    .filter((ts): ts is string => typeof ts === 'string' && ts.length > 0);
 }
 
 /**

@@ -157,6 +157,7 @@ export const TrackerWebhookPayloadSchema = z.object({
     tags: z.array(z.string()).default([]),
     media_urls: z.array(z.string().url()).default([]),
     target_platforms: z.array(SocialPlatformSchema).optional(),
+    scheduled_for: z.string().datetime().nullable().optional(),
   }),
 });
 export type TrackerWebhookPayload = z.infer<typeof TrackerWebhookPayloadSchema>;

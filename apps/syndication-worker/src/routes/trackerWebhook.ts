@@ -8,11 +8,16 @@ import type { WorkerEnv } from '../types.js';
 import { logger } from '../lib/logger.js';
 import { LinksClient } from '../lib/linksClient.js';
 import {
+  computeNextCadenceSlot,
+  type CadenceTenantConfig,
+} from '../services/cadenceSlotter.js';
+import {
   createPublicationPost,
   deletePendingChannelDispatches,
   getActiveChannelConnections,
   getChannelDispatchesByPost,
   getPublicationPostBySource,
+  getScheduledPostTimestamps,
   getSyndicationDbClient,
   recordChannelDispatches,
   type SyndicationDbClient,
@@ -21,6 +26,8 @@ import {
 export interface TrackerWebhookOptions {
   db?: SyndicationDbClient;
   linksClient?: LinksClient;
+  now?: () => Date;
+  cadenceConfig?: CadenceTenantConfig;
 }
 
 /**
@@ -121,6 +128,25 @@ export async function handleTrackerWebhook(
     );
   }
 
+  // Determine scheduled_for: NEVER overwrite manually pinned scheduled_for dates.
+  const pinnedScheduledFor = payload.data.scheduled_for ?? existingPost?.scheduled_at ?? null;
+  let scheduledFor: string;
+  if (pinnedScheduledFor) {
+    scheduledFor = pinnedScheduledFor;
+  } else {
+    const nowDate = options.now?.() ?? new Date();
+    const existingScheduled = await getScheduledPostTimestamps(
+      db,
+      payload.tenant_id,
+      nowDate.toISOString(),
+    );
+    scheduledFor = computeNextCadenceSlot({
+      now: nowDate,
+      existingScheduledTimestamps: existingScheduled,
+      tenantConfig: options.cadenceConfig,
+    });
+  }
+
   // Reuse existing post if previous run failed before dispatching, or create new post
   let post = existingPost;
   if (!post) {
@@ -151,6 +177,7 @@ export async function handleTrackerWebhook(
       short_url: postShortUrl,
       media_urls: payload.data.media_urls,
       status: 'queued',
+      scheduled_at: scheduledFor,
     });
   }
 
@@ -221,9 +248,12 @@ export async function handleTrackerWebhook(
           platform: channel.platform,
           idempotency_key: `${post.id}:${channel.id}`,
           attempt: 1,
+          scheduled_for: scheduledFor,
           payload: {
             text: excerpt.text,
             linkUrl: excerpt.linkUrl,
+            canonicalUrl: post.canonical_url,
+            title: post.title,
             mediaUrls: post.media_urls,
             threadChunks: excerpt.threadChunks,
           },

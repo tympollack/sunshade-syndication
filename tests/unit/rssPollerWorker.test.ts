@@ -179,6 +179,9 @@ describe('rssPollerWorker', () => {
             return {
               select: () => ({
                 eq: () => ({
+                  not: () => ({
+                    gte: async () => ({ data: [], error: null }),
+                  }),
                   eq: () => ({
                     eq: () => ({
                       maybeSingle: async () => ({ data: null, error: null }),
@@ -331,6 +334,9 @@ describe('rssPollerWorker', () => {
             return {
               select: () => ({
                 eq: () => ({
+                  not: () => ({
+                    gte: async () => ({ data: [], error: null }),
+                  }),
                   eq: () => ({
                     eq: () => ({
                       maybeSingle: async () => ({ data: null, error: null }),
@@ -455,6 +461,9 @@ describe('rssPollerWorker', () => {
             return {
               select: () => ({
                 eq: () => ({
+                  not: () => ({
+                    gte: async () => ({ data: [], error: null }),
+                  }),
                   eq: () => ({
                     eq: () => ({
                       maybeSingle: async () => ({
@@ -600,6 +609,9 @@ describe('rssPollerWorker', () => {
             return {
               select: () => ({
                 eq: () => ({
+                  not: () => ({
+                    gte: async () => ({ data: [], error: null }),
+                  }),
                   eq: () => ({
                     eq: () => ({
                       maybeSingle: async () => ({
@@ -720,6 +732,9 @@ describe('rssPollerWorker', () => {
             return {
               select: () => ({
                 eq: () => ({
+                  not: () => ({
+                    gte: async () => ({ data: [], error: null }),
+                  }),
                   eq: () => ({
                     eq: () => ({
                       maybeSingle: async () => ({

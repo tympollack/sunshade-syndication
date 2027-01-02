@@ -131,6 +131,9 @@ describe('trackerWebhook', () => {
           return {
             select: () => ({
               eq: () => ({
+                not: () => ({
+                  gte: async () => ({ data: [], error: null }),
+                }),
                 eq: () => ({
                   eq: () => ({
                     maybeSingle: async () => ({ data: null, error: null }),
@@ -265,6 +268,9 @@ describe('trackerWebhook', () => {
           return {
             select: () => ({
               eq: () => ({
+                not: () => ({
+                  gte: async () => ({ data: [], error: null }),
+                }),
                 eq: () => ({
                   eq: () => ({
                     maybeSingle: async () => ({
@@ -347,6 +353,9 @@ describe('trackerWebhook', () => {
           return {
             select: () => ({
               eq: () => ({
+                not: () => ({
+                  gte: async () => ({ data: [], error: null }),
+                }),
                 eq: () => ({
                   eq: () => ({
                     maybeSingle: async () => ({
@@ -458,6 +467,9 @@ describe('trackerWebhook', () => {
           return {
             select: () => ({
               eq: () => ({
+                not: () => ({
+                  gte: async () => ({ data: [], error: null }),
+                }),
                 eq: () => ({
                   eq: () => ({
                     maybeSingle: async () => ({
@@ -546,6 +558,9 @@ describe('trackerWebhook', () => {
           return {
             select: () => ({
               eq: () => ({
+                not: () => ({
+                  gte: async () => ({ data: [], error: null }),
+                }),
                 eq: () => ({
                   eq: () => ({
                     maybeSingle: async () => ({

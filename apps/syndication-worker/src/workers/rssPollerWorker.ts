@@ -7,11 +7,16 @@ import type { WorkerEnv } from '../types.js';
 import { logger } from '../lib/logger.js';
 import { LinksClient } from '../lib/linksClient.js';
 import {
+  computeNextCadenceSlot,
+  type CadenceTenantConfig,
+} from '../services/cadenceSlotter.js';
+import {
   createPublicationPost,
   deletePendingChannelDispatches,
   getActiveChannelConnections,
   getChannelDispatchesByPost,
   getPublicationPostBySource,
+  getScheduledPostTimestamps,
   getSyndicationDbClient,
   isFeedItemProcessed,
   recordChannelDispatches,
@@ -33,6 +38,7 @@ export interface RssCronOptions {
   db?: SyndicationDbClient;
   fetch?: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
   linksClient?: LinksClient;
+  cadenceConfig?: CadenceTenantConfig;
 }
 
 export interface RssPollerSummary {
@@ -157,6 +163,12 @@ export async function handleRssCron(
       summary.itemsFound += items.length;
 
       const channels = await getActiveChannelConnections(db, tenantId);
+      const nowDate = options.now?.() ?? new Date();
+      const scheduledTimestamps = await getScheduledPostTimestamps(
+        db,
+        tenantId,
+        nowDate.toISOString(),
+      );
 
       for (const item of items) {
         const alreadyProcessed = await isFeedItemProcessed(db, tenantId, item.guid, feedUrl);
@@ -167,6 +179,18 @@ export async function handleRssCron(
 
         // Reuse existing post if previous run failed between post creation and feed_history recording
         let post = await getPublicationPostBySource(db, tenantId, 'substack_rss', item.guid);
+        let scheduledFor: string;
+
+        if (post?.scheduled_at) {
+          // Never overwrite manually pinned scheduled_at dates
+          scheduledFor = post.scheduled_at;
+        } else {
+          scheduledFor = computeNextCadenceSlot({
+            now: nowDate,
+            existingScheduledTimestamps: scheduledTimestamps,
+            tenantConfig: options.cadenceConfig,
+          });
+        }
 
         if (!post) {
           // Mint post canonical shortlink via links service (falls back safely if unavailable)
@@ -199,7 +223,9 @@ export async function handleRssCron(
             short_url: postShortUrl,
             media_urls: item.enclosureUrl ? [item.enclosureUrl] : [],
             status: 'queued',
+            scheduled_at: scheduledFor,
           });
+          scheduledTimestamps.push(scheduledFor);
         }
 
         // Reconcile against existing dispatch rows so recovery after a failed feed_history write
@@ -262,9 +288,12 @@ export async function handleRssCron(
                 platform: ch.platform,
                 idempotency_key: `${post.id}:${ch.id}`,
                 attempt: 1,
+                scheduled_for: scheduledFor,
                 payload: {
                   text: excerpt.text,
                   linkUrl: excerpt.linkUrl,
+                  canonicalUrl: post.canonical_url,
+                  title: post.title,
                   mediaUrls: post.media_urls,
                   threadChunks: excerpt.threadChunks,
                 },

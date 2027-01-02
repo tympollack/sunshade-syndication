@@ -228,6 +228,7 @@ describe('trackerWebhook', () => {
     const res = await handleTrackerWebhook(req, env, {
       db: mockDb,
       linksClient: mockLinksClient,
+      now: () => new Date('2026-01-05T17:55:00.000Z'),
     });
 
     expect(res.status).toBe(202);
@@ -448,6 +449,7 @@ describe('trackerWebhook', () => {
     const res = await handleTrackerWebhook(req, env, {
       db: mockDb,
       linksClient: mockLinksClient,
+      now: () => new Date('2026-01-05T17:55:00.000Z'),
     });
 
     expect(res.status).toBe(202);
@@ -543,7 +545,11 @@ describe('trackerWebhook', () => {
     const res = await handleTrackerWebhook(
       req,
       { TRACKER_WEBHOOK_SECRET: TEST_SECRET, SYNDICATION_QUEUE: mockQueue },
-      { db: mockDb, linksClient: { createShortLink: vi.fn().mockResolvedValue(null) } as unknown as LinksClient },
+      {
+        db: mockDb,
+        linksClient: { createShortLink: vi.fn().mockResolvedValue(null) } as unknown as LinksClient,
+        now: () => new Date('2026-01-05T17:55:00.000Z'),
+      },
     );
 
     expect(res.status).toBe(503);

@@ -1,4 +1,6 @@
 import {
+  BLUESKY_MAX_GRAPHEMES,
+  countGraphemes,
   splitIntoXThread,
   type SocialPlatform,
 } from '@digitalcanopy/syndication-core';
@@ -11,6 +13,7 @@ import {
 export const DEFAULT_TRUST_SCORE_THRESHOLD = 70;
 
 const CRITICAL_FLAG_PATTERN = /SSL|TLS|HIJACK|PHISH|INSECURE_HTTP_PROTOCOL/i;
+const graphemeSegmenter = new Intl.Segmenter('en', { granularity: 'grapheme' });
 
 export interface LinkTrustGateInput {
   platform: SocialPlatform;
@@ -106,6 +109,47 @@ function replaceUrlInText(
   return updated;
 }
 
+function truncateGraphemes(text: string, maxGraphemes: number): string {
+  if (countGraphemes(text) <= maxGraphemes) return text;
+  const segments: string[] = [];
+  for (const seg of graphemeSegmenter.segment(text)) {
+    if (segments.length >= Math.max(0, maxGraphemes - 1)) break;
+    segments.push(seg.segment);
+  }
+  return `${segments.join('').trimEnd()}\u2026`;
+}
+
+/**
+ * Re-budgets a Bluesky post when replacing an existing URL with a longer shortlink
+ * would exceed AT Protocol's 300-grapheme limit. Preserves the complete shortlink
+ * and trailing hashtag line while truncating only the copy portion.
+ */
+function rebudgetBlueskyText(text: string, shortUrl: string): string {
+  if (countGraphemes(text) <= BLUESKY_MAX_GRAPHEMES) {
+    return text;
+  }
+
+  const urlIndex = text.lastIndexOf(shortUrl);
+  if (urlIndex === -1) {
+    const suffix = `\n\n${shortUrl}`;
+    const copyBudget = Math.max(1, BLUESKY_MAX_GRAPHEMES - countGraphemes(suffix));
+    return `${truncateGraphemes(text, copyBudget)}${suffix}`;
+  }
+
+  const prefix = text.slice(0, urlIndex).replace(/\s+$/, '');
+  const tail = text.slice(urlIndex + shortUrl.length); // optional "\n#tag1 #tag2"
+  const separator = prefix.length > 0 ? '\n\n' : '';
+  const suffix = `${separator}${shortUrl}${tail}`;
+  const suffixGraphemes = countGraphemes(suffix);
+
+  if (suffixGraphemes >= BLUESKY_MAX_GRAPHEMES) {
+    return truncateGraphemes(text, BLUESKY_MAX_GRAPHEMES);
+  }
+
+  const copyBudget = BLUESKY_MAX_GRAPHEMES - suffixGraphemes;
+  return `${truncateGraphemes(prefix, copyBudget)}${suffix}`;
+}
+
 /**
  * Pre-broadcast Trust Score gate and idempotent channel-tagged shortlink injector.
  * Must run strictly BEFORE calling any platform adapter so AT Protocol facet
@@ -161,20 +205,21 @@ export async function evaluateAndPrepareDispatchLink(
       ])
     : input.currentText;
 
+  if (input.platform === 'bluesky' && shortLink?.shortUrl) {
+    text = rebudgetBlueskyText(text, shortLink.shortUrl);
+  }
+
   let threadChunks = input.currentThreadChunks;
   if (input.platform === 'x' && shortLink?.shortUrl) {
     if (input.currentThreadChunks && input.currentThreadChunks.length > 0) {
-      threadChunks = input.currentThreadChunks.map((chunk) =>
-        replaceUrlInText(chunk, shortLink.shortUrl, [input.currentLinkUrl, input.canonicalUrl]),
-      );
-      if (threadChunks[0] && !threadChunks[0].includes(shortLink.shortUrl)) {
-        const rethreaded = splitIntoXThread(input.currentText, { shortUrl: shortLink.shortUrl });
-        if (rethreaded.chunks.length > 0) {
-          text = rethreaded.anchorTweetText;
-          threadChunks = [rethreaded.anchorTweetText, ...rethreaded.chunks.slice(1)];
-        }
-      }
-    } else {
+      // Preserve all original reply chunks verbatim; only update the anchor tweet URL.
+      const replies = input.currentThreadChunks.slice(1);
+      const anchor = text.includes(shortLink.shortUrl)
+        ? text
+        : `${text.trimEnd()} ${shortLink.shortUrl}`.trim();
+      text = anchor;
+      threadChunks = [anchor, ...replies];
+    } else if (!text.includes(shortLink.shortUrl)) {
       const rethreaded = splitIntoXThread(input.currentText, { shortUrl: shortLink.shortUrl });
       if (rethreaded.chunks.length > 0) {
         text = rethreaded.anchorTweetText;

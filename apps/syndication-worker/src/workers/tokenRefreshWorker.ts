@@ -519,14 +519,19 @@ export async function handleTokenRefreshCron(
     if (refreshResult.success && refreshResult.accessToken && refreshResult.tokenExpiresAt) {
       if (typeof db.rpc === 'function') {
         try {
+          // For Meta, store pageAccessToken in access_token and renewable userAccessToken in refresh_token.
           const accessTokenToStore =
-            conn.platform === 'meta' && refreshResult.pageAccessToken
-              ? refreshResult.pageAccessToken
+            conn.platform === 'meta'
+              ? (refreshResult.pageAccessToken ?? refreshResult.accessToken)
               : refreshResult.accessToken;
+          const refreshTokenToStore =
+            conn.platform === 'meta'
+              ? refreshResult.accessToken
+              : refreshResult.refreshToken;
           const rpcResult = await upsertChannelSecrets(db, {
             connectionId: conn.id,
             accessToken: accessTokenToStore,
-            refreshToken: refreshResult.refreshToken,
+            refreshToken: refreshTokenToStore,
             tokenExpiresAt: refreshResult.tokenExpiresAt,
             status: 'active',
             expectedTokenExpiresAt: conn.token_expires_at,

@@ -8,8 +8,13 @@ import { logger } from '../lib/logger.js';
 import { LinksClient } from '../lib/linksClient.js';
 import {
   computeNextCadenceSlot,
+  DEFAULT_MIN_SPACING_HOURS,
   type CadenceTenantConfig,
 } from '../services/cadenceSlotter.js';
+import {
+  computeQueueDelaySeconds,
+  isWithinImmediateDispatchWindow,
+} from '../services/dueDispatchScheduler.js';
 import {
   createPublicationPost,
   deletePendingChannelDispatches,
@@ -164,10 +169,14 @@ export async function handleRssCron(
 
       const channels = await getActiveChannelConnections(db, tenantId);
       const nowDate = options.now?.() ?? new Date();
+      const minSpacingHours = options.cadenceConfig?.minSpacingHours ?? DEFAULT_MIN_SPACING_HOURS;
+      const lookbackIso = new Date(
+        nowDate.getTime() - Math.max(0, minSpacingHours) * 60 * 60 * 1000,
+      ).toISOString();
       const scheduledTimestamps = await getScheduledPostTimestamps(
         db,
         tenantId,
-        nowDate.toISOString(),
+        lookbackIso,
       );
 
       for (const item of items) {
@@ -245,7 +254,11 @@ export async function handleRssCron(
         }
 
         if (env.SYNDICATION_QUEUE && missingChannels.length > 0) {
-          const queueMessages: Array<{ body: ChannelDispatchJob }> = [];
+          const shouldEnqueueNow = isWithinImmediateDispatchWindow(scheduledFor, nowDate.getTime());
+          const delaySeconds = shouldEnqueueNow
+            ? computeQueueDelaySeconds(scheduledFor, nowDate.getTime())
+            : 0;
+          const queueMessages: Array<{ body: ChannelDispatchJob; delaySeconds?: number }> = [];
 
           for (const ch of missingChannels) {
             let channelShortUrl = post.short_url ?? undefined;
@@ -280,6 +293,7 @@ export async function handleRssCron(
             });
 
             queueMessages.push({
+              ...(delaySeconds > 0 ? { delaySeconds } : {}),
               body: {
                 dispatch_id: crypto.randomUUID(),
                 post_id: post.id,
@@ -318,12 +332,21 @@ export async function handleRssCron(
             })),
           );
 
-          try {
-            await env.SYNDICATION_QUEUE.sendBatch(queueMessages);
+          if (shouldEnqueueNow) {
+            try {
+              await env.SYNDICATION_QUEUE.sendBatch(queueMessages);
+              summary.postsQueued += queueMessages.length;
+            } catch (enqueueErr) {
+              await deletePendingChannelDispatches(db, tenantId, dispatchIds).catch(() => undefined);
+              throw enqueueErr;
+            }
+          } else {
             summary.postsQueued += queueMessages.length;
-          } catch (enqueueErr) {
-            await deletePendingChannelDispatches(db, tenantId, dispatchIds).catch(() => undefined);
-            throw enqueueErr;
+            logger.info('Deferred future-scheduled RSS dispatch to cron pump', {
+              postId: post.id,
+              scheduledFor,
+              channelCount: queueMessages.length,
+            });
           }
         }
 

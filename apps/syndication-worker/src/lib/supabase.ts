@@ -236,19 +236,31 @@ export function applyVaultTokensToCredentials(
 ): Record<string, unknown> {
   const merged: Record<string, unknown> = { ...baseCredentials };
 
+  if (platform === 'meta') {
+    // Role-aware mapping for Meta:
+    // - access_token stores the publishing pageAccessToken (or accessToken fallback)
+    // - refresh_token stores the renewable long-lived userAccessToken
+    if (accessToken) {
+      merged['pageAccessToken'] = accessToken;
+    }
+    if (refreshToken) {
+      merged['userAccessToken'] = refreshToken;
+      merged['accessToken'] = refreshToken;
+    } else if (accessToken) {
+      merged['accessToken'] = accessToken;
+      if (!merged['userAccessToken']) {
+        merged['userAccessToken'] = accessToken;
+      }
+    }
+    return merged;
+  }
+
   if (accessToken) {
     merged['accessToken'] = accessToken;
     if (platform === 'bluesky') {
       merged['accessJwt'] = accessToken;
     } else if (platform === 'x') {
       merged['bearerToken'] = accessToken;
-    } else if (platform === 'meta') {
-      if (!merged['pageAccessToken']) {
-        merged['pageAccessToken'] = accessToken;
-      }
-      if (!merged['userAccessToken']) {
-        merged['userAccessToken'] = accessToken;
-      }
     }
   }
 
@@ -741,4 +753,108 @@ export async function haltPublicationPostForTrust(
     });
     throw new Error(`Database error in haltPublicationPostForTrust: ${error.message}`);
   }
+}
+
+/**
+ * Atomically halts a publication post (`status = 'trust_halted'`, `error_log`)
+ * and marks the triggering channel dispatch `skipped`.
+ * Uses the `syndication.halt_post_for_trust` RPC when available so both writes
+ * commit or roll back together; verifies matched rows otherwise.
+ */
+export async function haltPostForTrustAtomic(
+  db: SyndicationDbClient,
+  params: {
+    dispatchId: string;
+    tenantId: string;
+    postId: string;
+    idempotencyKey: string;
+    attempt: number;
+    errorLog: string;
+  },
+): Promise<boolean> {
+  if (typeof db.rpc === 'function') {
+    const { data, error } = await db.rpc('halt_post_for_trust', {
+      p_tenant_id: params.tenantId,
+      p_post_id: params.postId,
+      p_idempotency_key: params.idempotencyKey,
+      p_attempt: params.attempt,
+      p_error_log: params.errorLog,
+    });
+
+    if (error) {
+      logger.error('Atomic halt_post_for_trust RPC failed', {
+        tenantId: params.tenantId,
+        postId: params.postId,
+        dispatchId: params.dispatchId,
+        error: error.message,
+      });
+      throw new Error(`Database error in haltPostForTrustAtomic: ${error.message}`);
+    }
+
+    return Boolean((data as { halted?: boolean } | null)?.halted);
+  }
+
+  await haltPublicationPostForTrust(db, params.tenantId, params.postId, params.errorLog);
+  return updateChannelDispatch(db, {
+    dispatchId: params.dispatchId,
+    tenantId: params.tenantId,
+    idempotencyKey: params.idempotencyKey,
+    status: 'skipped',
+    attempt: params.attempt,
+    errorMessage: params.errorLog,
+  });
+}
+
+/**
+ * Queries queued publication posts whose `scheduled_at` is due on or before `cutoffIso`.
+ */
+export async function getDueScheduledPosts(
+  db: SyndicationDbClient,
+  cutoffIso: string,
+): Promise<PublicationPost[]> {
+  const { data, error } = await db
+    .from('publication_posts')
+    .select('*')
+    .eq('status', 'queued')
+    .not('scheduled_at', 'is', null)
+    .lte('scheduled_at', cutoffIso);
+
+  if (error) {
+    logger.error('Failed to query due scheduled publication posts', {
+      cutoffIso,
+      error: error.message,
+    });
+    throw new Error(`Database error in getDueScheduledPosts: ${error.message}`);
+  }
+
+  return (data ?? []) as PublicationPost[];
+}
+
+/**
+ * Marks a queued publication post as `publishing` after its due dispatches are
+ * accepted by `SYNDICATION_QUEUE` (CAS on `status = 'queued'`).
+ */
+export async function markScheduledPostEnqueued(
+  db: SyndicationDbClient,
+  tenantId: string,
+  postId: string,
+): Promise<boolean> {
+  const { data, error } = await db
+    .from('publication_posts')
+    .update({ status: 'publishing' })
+    .eq('id', postId)
+    .eq('tenant_id', tenantId)
+    .eq('status', 'queued')
+    .select('id');
+
+  if (error) {
+    logger.error('Failed to mark scheduled post enqueued', {
+      tenantId,
+      postId,
+      error: error.message,
+    });
+    throw new Error(`Database error in markScheduledPostEnqueued: ${error.message}`);
+  }
+
+  return Array.isArray(data) && data.length > 0;
 }

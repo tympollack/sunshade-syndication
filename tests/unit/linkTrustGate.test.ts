@@ -1,5 +1,9 @@
 import { describe, expect, it, vi } from 'vitest';
-import type { ChannelDispatchJob } from '@digitalcanopy/syndication-core';
+import {
+  buildPlatformExcerpt,
+  validateBlueskyText,
+  type ChannelDispatchJob,
+} from '@digitalcanopy/syndication-core';
 import {
   LinksClient,
   type TrustScoreResult,
@@ -272,5 +276,168 @@ describe('linkTrustGate & LinksClient', () => {
       expect(xResult.threadChunks?.length).toBeGreaterThanOrEqual(2);
       expect(xResult.threadChunks?.[0]).toContain('/syn-post-abc-123/x');
     }
+  });
+
+  it('preserves all X reply chunks from buildPlatformExcerpt with exactly one shortlink in the anchor', async () => {
+    const originalUrl = 'https://links-stag.sunshade.icu/old';
+    const longBody =
+      'First sentence introduces the release clearly with helpful context for engineers reading the thread. ' +
+      'Second sentence expands on Vault isolation, shortlink trust gating, and deterministic scheduling behavior across timezones. ' +
+      'Third sentence dives into DST spring-forward safety and minimum spacing invariants across dense queues. ' +
+      'Fourth sentence closes with deployment guidance, rollback guarantees, and observability checks.';
+
+    const excerpt = buildPlatformExcerpt({
+      title: 'Release Dispatch',
+      body: longBody,
+      url: 'https://sunshade.icu/release',
+      shortUrl: originalUrl,
+      platform: 'x',
+    });
+    expect(excerpt.threadChunks?.length).toBeGreaterThanOrEqual(2);
+
+    const mintedShortUrl = 'https://links-stag.sunshade.icu/syn-x-thread-1/x';
+    const mockLinksClient = {
+      getTrustScore: vi.fn().mockResolvedValue({
+        url: 'https://sunshade.icu/release',
+        trustScore: 95,
+        tier: 'high',
+        pillars: { targetHygiene: 25, authorProvenance: 32, contentIntegrity: 20, ecosystemReputation: 18 },
+        flags: [],
+        interstitialRequired: false,
+      }),
+      createShortLink: vi.fn().mockResolvedValue({
+        shortUrl: mintedShortUrl,
+        slug: 'syn-x-thread-1',
+        channelTag: 'x',
+        destinationUrl: 'https://sunshade.icu/release',
+      }),
+    } as unknown as LinksClient;
+
+    const result = await evaluateAndPrepareDispatchLink({
+      platform: 'x',
+      canonicalUrl: 'https://sunshade.icu/release',
+      currentText: excerpt.text,
+      currentLinkUrl: excerpt.linkUrl,
+      currentThreadChunks: excerpt.threadChunks,
+      postId: 'x-thread-1',
+      tenantId: 't-1',
+      linksClient: mockLinksClient,
+    });
+
+    expect(result.allowed).toBe(true);
+    if (result.allowed) {
+      expect(result.threadChunks?.length).toBe(excerpt.threadChunks?.length);
+      expect(result.threadChunks?.slice(1)).toEqual(excerpt.threadChunks?.slice(1));
+      const anchorUrls = result.threadChunks?.[0]?.match(/https?:\/\/\S+/g) ?? [];
+      expect(anchorUrls).toEqual([mintedShortUrl]);
+    }
+  });
+
+  it('re-budgets Bluesky posts to <= 300 graphemes when the minted shortlink is longer', async () => {
+    const initialShortUrl = 'https://l.icu/a';
+    const longerMintedUrl = 'https://links-stag.sunshade.icu/syn-00000000-1111-2222-3333-444444444444/bsky';
+    const excerpt = buildPlatformExcerpt({
+      title: 'Long Bluesky Post',
+      body: 'Edge engineering notes covering Vault secrets, trust score verification, and deterministic cadence slotting. '.repeat(5),
+      url: 'https://sunshade.icu/long-post',
+      shortUrl: initialShortUrl,
+      platform: 'bluesky',
+      tags: ['SunShade', 'Edge'],
+    });
+    expect(validateBlueskyText(excerpt.text).valid).toBe(true);
+
+    const mockLinksClient = {
+      getTrustScore: vi.fn().mockResolvedValue({
+        url: 'https://sunshade.icu/long-post',
+        trustScore: 90,
+        tier: 'high',
+        pillars: { targetHygiene: 25, authorProvenance: 27, contentIntegrity: 20, ecosystemReputation: 18 },
+        flags: [],
+        interstitialRequired: false,
+      }),
+      createShortLink: vi.fn().mockResolvedValue({
+        shortUrl: longerMintedUrl,
+        slug: 'syn-00000000-1111-2222-3333-444444444444',
+        channelTag: 'bsky',
+        destinationUrl: 'https://sunshade.icu/long-post',
+      }),
+    } as unknown as LinksClient;
+
+    const result = await evaluateAndPrepareDispatchLink({
+      platform: 'bluesky',
+      canonicalUrl: 'https://sunshade.icu/long-post',
+      currentText: excerpt.text,
+      currentLinkUrl: excerpt.linkUrl,
+      postId: '00000000-1111-2222-3333-444444444444',
+      tenantId: 't-1',
+      linksClient: mockLinksClient,
+    });
+
+    expect(result.allowed).toBe(true);
+    if (result.allowed) {
+      expect(validateBlueskyText(result.text).valid).toBe(true);
+      expect(result.text).toContain(longerMintedUrl);
+      expect(result.text).toContain('#SunShade #Edge');
+    }
+  });
+
+  it('retries instead of acking when persisting a trust_halted outcome fails', async () => {
+    const mockLinksClient = {
+      getTrustScore: vi.fn().mockResolvedValue({
+        url: 'https://bad.example',
+        trustScore: 30,
+        tier: 'degraded',
+        pillars: { targetHygiene: 0, authorProvenance: 0, contentIntegrity: 10, ecosystemReputation: 20 },
+        flags: ['INSECURE_HTTP_PROTOCOL'],
+        interstitialRequired: true,
+      }),
+      createShortLink: vi.fn(),
+    } as unknown as LinksClient;
+
+    const mockDb = {
+      rpc: vi.fn().mockResolvedValue({ data: null, error: { message: 'connection reset' } }),
+      from: () => ({
+        select: () => ({
+          eq: () => ({
+            eq: () => ({
+              maybeSingle: async () => ({ data: { id: 'd-halt-err', status: 'pending', attempt: 1 }, error: null }),
+            }),
+          }),
+        }),
+      }),
+    } as unknown as SyndicationDbClient;
+
+    const blueskyAdapter = createSuccessMockAdapter('bluesky');
+    const msg = createMessage({
+      dispatch_id: 'd-halt-err',
+      post_id: 'post-halt-err',
+      tenant_id: 't-1',
+      channel_connection_id: 'c-bsky',
+      platform: 'bluesky',
+      idempotency_key: 'post-halt-err:c-bsky',
+      attempt: 1,
+      payload: {
+        text: 'Bad link https://bad.example',
+        linkUrl: 'https://bad.example',
+        canonicalUrl: 'https://bad.example',
+        mediaUrls: [],
+      },
+    });
+
+    const outcomes = await processDispatchBatch([msg], {
+      adapters: {
+        bluesky: blueskyAdapter,
+        linkedin: createSuccessMockAdapter('linkedin'),
+        x: createSuccessMockAdapter('x'),
+        meta: createSuccessMockAdapter('meta'),
+      },
+      db: mockDb,
+      linksClient: mockLinksClient,
+    });
+
+    expect(outcomes[0]?.action).toBe('retried');
+    expect(msg.retried).toBe(true);
+    expect(msg.acked).toBe(false);
+    expect(blueskyAdapter.calls).toHaveLength(0);
   });
 });

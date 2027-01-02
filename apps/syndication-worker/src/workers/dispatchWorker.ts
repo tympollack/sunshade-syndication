@@ -13,7 +13,7 @@ import {
   getChannelConnectionById,
   getChannelDispatch,
   getSyndicationDbClient,
-  haltPublicationPostForTrust,
+  haltPostForTrustAtomic,
   readChannelSecrets,
   syncPublicationPostStatus,
   updateChannelDispatch,
@@ -414,22 +414,57 @@ export async function processDispatchBatch(
         });
 
         if (deps.db) {
+          let haltedDurably = false;
           try {
-            await haltPublicationPostForTrust(deps.db, job.tenant_id, job.post_id, gateResult.reason);
-            await updateChannelDispatch(deps.db, {
+            haltedDurably = await haltPostForTrustAtomic(deps.db, {
               dispatchId: job.dispatch_id,
               tenantId: job.tenant_id,
+              postId: job.post_id,
               idempotencyKey: job.idempotency_key,
-              status: 'skipped',
               attempt: currentAttempt,
-              errorMessage: gateResult.reason,
+              errorLog: gateResult.reason,
             });
           } catch (dbErr) {
-            logger.error('Failed to persist trust_halted status in DB', {
+            const errorMsg = dbErr instanceof Error ? dbErr.message : String(dbErr);
+            logger.error('Failed to persist trust_halted status in DB; retrying without calling adapter', {
               dispatchId: job.dispatch_id,
               postId: job.post_id,
-              error: dbErr instanceof Error ? dbErr.message : String(dbErr),
+              error: errorMsg,
             });
+            message.retry({ delaySeconds: 15 });
+            outcomes.push({
+              dispatchId: job.dispatch_id,
+              platform: job.platform,
+              channelConnectionId: job.channel_connection_id,
+              action: 'retried',
+              result: {
+                success: false,
+                retryable: true,
+                error: `Failed to persist trust halt: ${errorMsg}`,
+              },
+            });
+            continue;
+          }
+
+          if (!haltedDurably) {
+            logger.warn('Trust halt did not update dispatch row; retrying without calling adapter', {
+              dispatchId: job.dispatch_id,
+              postId: job.post_id,
+              idempotencyKey: job.idempotency_key,
+            });
+            message.retry({ delaySeconds: 15 });
+            outcomes.push({
+              dispatchId: job.dispatch_id,
+              platform: job.platform,
+              channelConnectionId: job.channel_connection_id,
+              action: 'retried',
+              result: {
+                success: false,
+                retryable: true,
+                error: 'Trust halt did not match dispatch row',
+              },
+            });
+            continue;
           }
         }
 

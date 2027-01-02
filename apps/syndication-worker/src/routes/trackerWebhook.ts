@@ -9,8 +9,13 @@ import { logger } from '../lib/logger.js';
 import { LinksClient } from '../lib/linksClient.js';
 import {
   computeNextCadenceSlot,
+  DEFAULT_MIN_SPACING_HOURS,
   type CadenceTenantConfig,
 } from '../services/cadenceSlotter.js';
+import {
+  computeQueueDelaySeconds,
+  isWithinImmediateDispatchWindow,
+} from '../services/dueDispatchScheduler.js';
 import {
   createPublicationPost,
   deletePendingChannelDispatches,
@@ -129,16 +134,20 @@ export async function handleTrackerWebhook(
   }
 
   // Determine scheduled_for: NEVER overwrite manually pinned scheduled_for dates.
+  const nowDate = options.now?.() ?? new Date();
+  const minSpacingHours = options.cadenceConfig?.minSpacingHours ?? DEFAULT_MIN_SPACING_HOURS;
   const pinnedScheduledFor = payload.data.scheduled_for ?? existingPost?.scheduled_at ?? null;
   let scheduledFor: string;
   if (pinnedScheduledFor) {
     scheduledFor = pinnedScheduledFor;
   } else {
-    const nowDate = options.now?.() ?? new Date();
+    const lookbackIso = new Date(
+      nowDate.getTime() - Math.max(0, minSpacingHours) * 60 * 60 * 1000,
+    ).toISOString();
     const existingScheduled = await getScheduledPostTimestamps(
       db,
       payload.tenant_id,
-      nowDate.toISOString(),
+      lookbackIso,
     );
     scheduledFor = computeNextCadenceSlot({
       now: nowDate,
@@ -204,9 +213,14 @@ export async function handleTrackerWebhook(
   }
 
   let queuedChannels = 0;
+  let deferred = false;
 
   if (env.SYNDICATION_QUEUE && targetChannels.length > 0) {
-    const queueMessages: Array<{ body: ChannelDispatchJob }> = [];
+    const shouldEnqueueNow = isWithinImmediateDispatchWindow(scheduledFor, nowDate.getTime());
+    const delaySeconds = shouldEnqueueNow
+      ? computeQueueDelaySeconds(scheduledFor, nowDate.getTime())
+      : 0;
+    const queueMessages: Array<{ body: ChannelDispatchJob; delaySeconds?: number }> = [];
 
     for (const channel of targetChannels) {
       let channelShortUrl = post.short_url ?? undefined;
@@ -240,6 +254,7 @@ export async function handleTrackerWebhook(
       });
 
       queueMessages.push({
+        ...(delaySeconds > 0 ? { delaySeconds } : {}),
         body: {
           dispatch_id: crypto.randomUUID(),
           post_id: post.id,
@@ -278,24 +293,34 @@ export async function handleTrackerWebhook(
       })),
     );
 
-    try {
-      await env.SYNDICATION_QUEUE.sendBatch(queueMessages);
-      queuedChannels = queueMessages.length;
-    } catch (enqueueErr) {
-      logger.error('Failed to enqueue tracker dispatch batch; rolling back pending dispatch rows', {
-        postId: post.id,
-        error: enqueueErr instanceof Error ? enqueueErr.message : String(enqueueErr),
-      });
-      await deletePendingChannelDispatches(db, payload.tenant_id, dispatchIds).catch(() => undefined);
-      return new Response(
-        JSON.stringify({
-          accepted: false,
-          error: 'Failed to enqueue dispatch batch',
+    if (shouldEnqueueNow) {
+      try {
+        await env.SYNDICATION_QUEUE.sendBatch(queueMessages);
+        queuedChannels = queueMessages.length;
+      } catch (enqueueErr) {
+        logger.error('Failed to enqueue tracker dispatch batch; rolling back pending dispatch rows', {
           postId: post.id,
-          queuedChannels: 0,
-        }),
-        { status: 503, headers: { 'Content-Type': 'application/json' } },
-      );
+          error: enqueueErr instanceof Error ? enqueueErr.message : String(enqueueErr),
+        });
+        await deletePendingChannelDispatches(db, payload.tenant_id, dispatchIds).catch(() => undefined);
+        return new Response(
+          JSON.stringify({
+            accepted: false,
+            error: 'Failed to enqueue dispatch batch',
+            postId: post.id,
+            queuedChannels: 0,
+          }),
+          { status: 503, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+    } else {
+      deferred = true;
+      queuedChannels = queueMessages.length;
+      logger.info('Deferred future-scheduled tracker dispatch to cron pump', {
+        postId: post.id,
+        scheduledFor,
+        channelCount: queuedChannels,
+      });
     }
   }
 
@@ -303,6 +328,7 @@ export async function handleTrackerWebhook(
     postId: post.id,
     externalRefId: payload.data.external_ref_id,
     channelCount: queuedChannels,
+    deferred,
   });
 
   return new Response(
@@ -310,6 +336,8 @@ export async function handleTrackerWebhook(
       accepted: true,
       postId: post.id,
       queuedChannels,
+      deferred,
+      scheduledFor,
     }),
     { status: 202, headers: { 'Content-Type': 'application/json' } },
   );

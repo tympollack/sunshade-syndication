@@ -2,6 +2,11 @@ import {
   detectBlueskyFacets,
   validateBlueskyText,
 } from '@digitalcanopy/syndication-core';
+import {
+  buildReelFallback,
+  loadR2MediaStream,
+  validateMediaAsset,
+} from '../services/mediaIngest.js';
 import type { DispatchRequest, DispatchResult, SocialAdapter } from './types.js';
 
 export interface BlueskyBlobRef {
@@ -62,7 +67,19 @@ export class BlueskyAdapter implements SocialAdapter {
   ): Promise<DispatchResult> {
     const fetchFn = overrideOptions?.fetchFn ?? this.fetchFn;
 
-    // 1. Strict 300-grapheme limit check
+    // 1. Validate optional R2 media_asset strictly BEFORE any external API call
+    if (request.mediaAsset) {
+      const mediaCheck = validateMediaAsset(request.mediaAsset);
+      if (!mediaCheck.valid) {
+        return {
+          success: false,
+          retryable: false,
+          error: mediaCheck.error,
+        };
+      }
+    }
+
+    // 2. Strict 300-grapheme limit check
     const validation = validateBlueskyText(request.text);
     if (!validation.valid) {
       return {
@@ -113,11 +130,65 @@ export class BlueskyAdapter implements SocialAdapter {
         };
       }
 
-      // 4. Handle Media Embeds or Link Preview Embed
+      // 4. Handle R2 Reel Video Attachment, Media Embeds, or Link Preview Embed
       let embed: BlueskyEmbed | undefined;
+      let effectiveMediaUrls = request.mediaUrls ?? [];
+      let effectiveText = request.text;
+      let effectiveLinkUrl = request.linkUrl;
 
-      if (request.mediaUrls && request.mediaUrls.length > 0) {
-        const targetMediaUrls = request.mediaUrls.slice(0, BLUESKY_MAX_MEDIA_COUNT);
+      if (request.mediaAsset && request.mediaAsset.mimeType === 'video/mp4') {
+        let uploadedVideo = false;
+        if (request.r2Bucket) {
+          const mediaStream = await loadR2MediaStream(request.r2Bucket, request.mediaAsset);
+          if (!mediaStream.ok) {
+            return {
+              success: false,
+              retryable: mediaStream.retryable,
+              error: mediaStream.error,
+            };
+          }
+
+          const uploadRes = await fetchFn(`${pdsUrl}/xrpc/com.atproto.repo.uploadBlob`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': mediaStream.contentType,
+              'Content-Length': String(mediaStream.size),
+              Authorization: `Bearer ${token}`,
+            },
+            body: mediaStream.stream,
+          });
+
+          if (uploadRes.ok) {
+            const uploadData = (await uploadRes.json()) as { blob?: BlueskyBlobRef };
+            if (uploadData.blob) {
+              embed = {
+                $type: 'app.bsky.embed.external',
+                external: {
+                  uri: request.linkUrl ?? request.mediaAsset.thumbnailUrl ?? '',
+                  title: String(request.credentials?.['linkTitle'] ?? 'Highlight Reel'),
+                  description: String(request.credentials?.['linkDescription'] ?? ''),
+                  thumb: uploadData.blob,
+                },
+              };
+              uploadedVideo = true;
+            }
+          }
+        }
+
+        if (!uploadedVideo) {
+          const fallback = buildReelFallback({
+            text: effectiveText,
+            linkUrl: effectiveLinkUrl,
+            thumbnailUrl: request.mediaAsset.thumbnailUrl,
+          });
+          effectiveText = validateBlueskyText(fallback.text).valid ? fallback.text : effectiveText;
+          effectiveLinkUrl = fallback.linkUrl;
+          effectiveMediaUrls = fallback.mediaUrls;
+        }
+      }
+
+      if (!embed && effectiveMediaUrls.length > 0) {
+        const targetMediaUrls = effectiveMediaUrls.slice(0, BLUESKY_MAX_MEDIA_COUNT);
         const imageAlts = (request.credentials?.['imageAlts'] as string[]) ?? [];
         const uploadedBlobs: BlueskyBlobRef[] = [];
 
@@ -195,11 +266,11 @@ export class BlueskyAdapter implements SocialAdapter {
             image: blob,
           })),
         };
-      } else if (request.linkUrl) {
+      } else if (!embed && effectiveLinkUrl) {
         embed = {
           $type: 'app.bsky.embed.external',
           external: {
-            uri: request.linkUrl,
+            uri: effectiveLinkUrl,
             title: String(request.credentials?.['linkTitle'] ?? ''),
             description: String(request.credentials?.['linkDescription'] ?? ''),
           },
@@ -209,8 +280,8 @@ export class BlueskyAdapter implements SocialAdapter {
       // 5. Create app.bsky.feed.post Record
       const recordPayload: Record<string, unknown> = {
         $type: 'app.bsky.feed.post',
-        text: request.text,
-        facets,
+        text: effectiveText,
+        facets: effectiveText === request.text ? facets : detectBlueskyFacets(effectiveText, resolveMentions),
         createdAt: new Date().toISOString(),
       };
 

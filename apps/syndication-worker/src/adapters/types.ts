@@ -1,4 +1,4 @@
-import type { SocialPlatform } from '@digitalcanopy/syndication-core';
+import type { MediaAsset, SocialPlatform } from '@digitalcanopy/syndication-core';
 
 export interface DispatchRequest {
   tenantId: string;
@@ -8,6 +8,8 @@ export interface DispatchRequest {
   text: string;
   linkUrl?: string;
   mediaUrls?: string[];
+  mediaAsset?: MediaAsset;
+  r2Bucket?: R2Bucket;
   threadChunks?: string[];
   scheduledAt?: string | null;
   credentials?: Record<string, unknown>;

@@ -158,6 +158,53 @@ function rebudgetBlueskyText(text: string, shortUrl: string): string {
 export async function evaluateAndPrepareDispatchLink(
   input: LinkTrustGateInput,
 ): Promise<LinkTrustGateResult> {
+  let parsedCanonical: URL;
+  try {
+    parsedCanonical = new URL(input.canonicalUrl);
+  } catch {
+    return {
+      allowed: false,
+      transient: false,
+      halted: true,
+      trustResult: {
+        url: input.canonicalUrl,
+        trustScore: 0,
+        tier: 'degraded',
+        pillars: {
+          targetHygiene: 0,
+          authorProvenance: 0,
+          contentIntegrity: 0,
+          ecosystemReputation: 0,
+        },
+        flags: ['MALFORMED_URL'],
+        interstitialRequired: true,
+      },
+      reason: `Pre-broadcast Trust Score gate halted dispatch: malformed canonical URL '${input.canonicalUrl}'`,
+    };
+  }
+
+  if (parsedCanonical.protocol !== 'http:' && parsedCanonical.protocol !== 'https:') {
+    return {
+      allowed: false,
+      transient: false,
+      halted: true,
+      trustResult: {
+        url: input.canonicalUrl,
+        trustScore: 0,
+        tier: 'degraded',
+        pillars: {
+          targetHygiene: 0,
+          authorProvenance: 0,
+          contentIntegrity: 0,
+          ecosystemReputation: 0,
+        },
+        flags: ['UNSUPPORTED_PROTOCOL'],
+        interstitialRequired: true,
+      },
+      reason: `Pre-broadcast Trust Score gate halted dispatch: unsupported URL protocol '${parsedCanonical.protocol}'`,
+    };
+  }
+
   const threshold =
     typeof input.threshold === 'number' && !Number.isNaN(input.threshold)
       ? input.threshold

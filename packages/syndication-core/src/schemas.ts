@@ -44,8 +44,30 @@ export const PublicationPostStatusSchema = z.enum([
   'partial_failure',
   'failed',
   'trust_halted',
+  'dismissed',
 ]);
 export type PublicationPostStatus = z.infer<typeof PublicationPostStatusSchema>;
+
+/**
+ * Supported MIME types for R2-hosted `@digitalcanopy/reels-engine` media assets.
+ */
+export const SupportedMediaMimeTypeSchema = z.enum([
+  'video/mp4',
+  'image/webp',
+  'image/png',
+]);
+export type SupportedMediaMimeType = z.infer<typeof SupportedMediaMimeTypeSchema>;
+
+/**
+ * Optional R2-hosted media attachment descriptor (e.g. 9:16 highlight reel clip).
+ */
+export const MediaAssetSchema = z.object({
+  r2Key: z.string().min(1),
+  mimeType: SupportedMediaMimeTypeSchema,
+  durationSec: z.number().nonnegative().optional(),
+  thumbnailUrl: z.string().url().optional(),
+});
+export type MediaAsset = z.infer<typeof MediaAssetSchema>;
 
 /**
  * Origin sources that can create a publication post.
@@ -71,6 +93,8 @@ export const PublicationPostSchema = z.object({
   canonical_url: z.string().url(),
   short_url: z.string().url().nullable().optional(),
   media_urls: z.array(z.string().url()).default([]),
+  media_asset: MediaAssetSchema.nullable().optional(),
+  metadata: z.record(z.string(), z.unknown()).default({}),
   status: PublicationPostStatusSchema,
   error_log: z.string().nullable().optional(),
   scheduled_at: z.string().datetime().nullable().optional(),
@@ -117,6 +141,7 @@ export const DispatchPayloadSchema = z.object({
   canonicalUrl: z.string().url().optional(),
   title: z.string().optional(),
   mediaUrls: z.array(z.string().url()).default([]),
+  mediaAsset: MediaAssetSchema.optional(),
   threadChunks: z.array(z.string().min(1)).optional(),
 });
 export type DispatchPayload = z.infer<typeof DispatchPayloadSchema>;
@@ -149,6 +174,7 @@ export const TrackerWebhookPayloadSchema = z.object({
     item_id: z.string().uuid(),
     external_ref_id: z.string().min(1),
     project_key: z.string().min(1),
+    item_type: z.string().min(1).optional(),
     title: z.string().min(1),
     summary: z.string().optional(),
     old_status: z.string().min(1),
@@ -158,6 +184,7 @@ export const TrackerWebhookPayloadSchema = z.object({
     media_urls: z.array(z.string().url()).default([]),
     target_platforms: z.array(SocialPlatformSchema).optional(),
     scheduled_for: z.string().datetime().nullable().optional(),
+    metadata: z.record(z.string(), z.unknown()).optional(),
   }),
 });
 export type TrackerWebhookPayload = z.infer<typeof TrackerWebhookPayloadSchema>;

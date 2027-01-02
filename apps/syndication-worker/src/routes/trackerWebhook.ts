@@ -17,6 +17,10 @@ import {
   isWithinImmediateDispatchWindow,
 } from '../services/dueDispatchScheduler.js';
 import {
+  buildEpicAnnouncementDrafts,
+  shouldAutoDraftEpic,
+} from '../services/draftTemplates.js';
+import {
   createPublicationPost,
   deletePendingChannelDispatches,
   getActiveChannelConnections,
@@ -86,6 +90,77 @@ export async function handleTrackerWebhook(
   }
 
   const payload = parsed.data;
+
+  // Auto-draft launch announcements for completed public epics (never auto-broadcast)
+  if (shouldAutoDraftEpic(payload)) {
+    const db = options.db ?? getSyndicationDbClient(env);
+    const existingEpicPost = await getPublicationPostBySource(
+      db,
+      payload.tenant_id,
+      'tracker',
+      payload.data.external_ref_id,
+    );
+
+    if (existingEpicPost) {
+      logger.info('Completed epic already has a broadcast draft; skipping duplicate', {
+        postId: existingEpicPost.id,
+        externalRefId: payload.data.external_ref_id,
+      });
+      return new Response(
+        JSON.stringify({
+          accepted: true,
+          duplicate: true,
+          postId: existingEpicPost.id,
+          status: existingEpicPost.status,
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }
+
+    const drafts = buildEpicAnnouncementDrafts({
+      title: payload.data.title,
+      summary: payload.data.summary,
+      projectKey: payload.data.project_key,
+      externalRefId: payload.data.external_ref_id,
+      changelogUrl: payload.data.canonical_url,
+      tags: payload.data.tags,
+    });
+
+    const draftPost = await createPublicationPost(db, {
+      tenant_id: payload.tenant_id,
+      source_type: 'tracker',
+      source_ref_id: payload.data.external_ref_id,
+      title: payload.data.title,
+      body: payload.data.summary ?? payload.data.title,
+      canonical_url: payload.data.canonical_url,
+      media_urls: payload.data.media_urls,
+      status: 'draft',
+      metadata: {
+        ...(payload.data.metadata ?? {}),
+        item_type: 'epic',
+        auto_drafted: true,
+        channel_drafts: drafts,
+      },
+    });
+
+    logger.info('Created auto-drafted epic launch announcement awaiting approval', {
+      postId: draftPost.id,
+      externalRefId: payload.data.external_ref_id,
+      projectKey: payload.data.project_key,
+    });
+
+    return new Response(
+      JSON.stringify({
+        accepted: true,
+        drafted: true,
+        postId: draftPost.id,
+        status: 'draft',
+        drafts,
+      }),
+      { status: 201, headers: { 'Content-Type': 'application/json' } },
+    );
+  }
+
   const isSyndicated =
     payload.data.new_status === 'syndicated' || payload.event === 'item.syndicated';
 

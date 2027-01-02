@@ -2,6 +2,7 @@ import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import type {
   ChannelConnection,
   FeedHistory,
+  MediaAsset,
   PublicationPost,
   SocialPlatform,
 } from '@digitalcanopy/syndication-core';
@@ -163,6 +164,8 @@ export async function createPublicationPost(
     canonical_url: string;
     short_url?: string;
     media_urls?: string[];
+    media_asset?: MediaAsset | null;
+    metadata?: Record<string, unknown>;
     status?: string;
     scheduled_at?: string | null;
   },
@@ -173,6 +176,7 @@ export async function createPublicationPost(
       ...post,
       status: post.status ?? 'queued',
       media_urls: post.media_urls ?? [],
+      ...(post.metadata !== undefined ? { metadata: post.metadata } : {}),
     })
     .select('*')
     .single();

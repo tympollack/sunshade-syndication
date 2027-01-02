@@ -2,6 +2,7 @@ import type { ChannelDispatchJob } from '@digitalcanopy/syndication-core';
 import type { WorkerEnv } from './types.js';
 import { handleHealthRequest } from './routes/health.js';
 import { handleTrackerWebhook } from './routes/trackerWebhook.js';
+import { handleAdminDlqRequest } from './routes/adminDlq.js';
 import { handleQueueBatch } from './workers/dispatchWorker.js';
 import { handleRssCron } from './workers/rssPollerWorker.js';
 import { handleTokenRefreshCron } from './workers/tokenRefreshWorker.js';
@@ -18,6 +19,10 @@ const worker: ExportedHandler<WorkerEnv, ChannelDispatchJob> = {
 
     if (request.method === 'POST' && url.pathname === '/api/v1/webhooks/tracker') {
       return handleTrackerWebhook(request, env);
+    }
+
+    if (url.pathname === '/api/v1/admin/dlq' || url.pathname.startsWith('/api/v1/admin/dlq/')) {
+      return handleAdminDlqRequest(request, env);
     }
 
     return new Response(JSON.stringify({ error: 'Not Found' }), {

@@ -11,7 +11,7 @@ export default defineConfig({
     },
   },
   test: {
-    include: ['tests/unit/**/*.test.ts'],
+    include: ['tests/unit/**/*.test.ts', 'apps/**/src/**/__tests__/*.test.ts'],
     exclude: ['tests/integration/**', 'node_modules/**', 'dist/**'],
     environment: 'node',
     globals: false,

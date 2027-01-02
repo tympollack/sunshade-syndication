@@ -1,4 +1,9 @@
 import { splitIntoXThread, X_MAX_TWEET_CHARS } from '@digitalcanopy/syndication-core';
+import {
+  buildReelFallback,
+  loadR2MediaStream,
+  validateMediaAsset,
+} from '../services/mediaIngest.js';
 import type { DispatchRequest, DispatchResult, SocialAdapter } from './types.js';
 
 export const X_FREE_TIER_MONTHLY_QUOTA = 1500;
@@ -88,6 +93,18 @@ export class XTwitterAdapter implements SocialAdapter {
         ? (request.credentials['monthlyQuota'] as number)
         : overrideOptions?.monthlyQuota) ?? this.defaultMonthlyQuota;
 
+    // 0. Validate optional R2 media_asset strictly BEFORE any external API call
+    if (request.mediaAsset) {
+      const mediaCheck = validateMediaAsset(request.mediaAsset);
+      if (!mediaCheck.valid) {
+        return {
+          success: false,
+          retryable: false,
+          error: mediaCheck.error,
+        };
+      }
+    }
+
     // 1. Thread Chunking and 280-Character Bound Validation
     let chunks: string[];
     if (request.threadChunks && request.threadChunks.length > 0) {
@@ -169,6 +186,49 @@ export class XTwitterAdapter implements SocialAdapter {
 
     try {
       const token = String(request.credentials['bearerToken']);
+      let uploadedVideoMediaId: string | undefined;
+
+      if (request.mediaAsset && request.mediaAsset.mimeType === 'video/mp4') {
+        if (request.r2Bucket) {
+          const mediaStream = await loadR2MediaStream(request.r2Bucket, request.mediaAsset);
+          if (!mediaStream.ok) {
+            return {
+              success: false,
+              retryable: mediaStream.retryable,
+              error: mediaStream.error,
+            };
+          }
+
+          try {
+            const uploadRes = await fetchFn('https://upload.twitter.com/1.1/media/upload.json', {
+              method: 'POST',
+              headers: {
+                'Content-Type': mediaStream.contentType,
+                'Content-Length': String(mediaStream.size),
+                Authorization: `Bearer ${token}`,
+              },
+              body: mediaStream.stream,
+            });
+            if (uploadRes.ok) {
+              const uploadData = (await uploadRes.json()) as { media_id_string?: string };
+              uploadedVideoMediaId = uploadData.media_id_string;
+            }
+          } catch {
+            // Fall through cleanly to thumbnail/watch-link fallback
+          }
+        }
+
+        if (!uploadedVideoMediaId && chunks[0]) {
+          const fallback = buildReelFallback({
+            text: chunks[0],
+            linkUrl: request.linkUrl,
+            thumbnailUrl: request.mediaAsset.thumbnailUrl,
+          });
+          if (calculateXEffectiveLength(fallback.text) <= X_MAX_TWEET_CHARS) {
+            chunks[0] = fallback.text;
+          }
+        }
+      }
 
       for (let i = 0; i < chunks.length; i++) {
         const chunk = chunks[i]!;
@@ -178,8 +238,10 @@ export class XTwitterAdapter implements SocialAdapter {
           payload['reply'] = { in_reply_to_tweet_id: lastTweetId };
         }
 
-        // Attach media IDs to anchor tweet if provided
-        if (
+        // Attach uploaded reel video or supplied media IDs to anchor tweet
+        if (i === 0 && uploadedVideoMediaId) {
+          payload['media'] = { media_ids: [uploadedVideoMediaId] };
+        } else if (
           i === 0 &&
           Array.isArray(request.credentials['mediaIds']) &&
           request.credentials['mediaIds'].length > 0

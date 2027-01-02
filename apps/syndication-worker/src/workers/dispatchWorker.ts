@@ -51,6 +51,7 @@ export interface ProcessDispatchDeps {
   db?: SyndicationDbClient;
   linksClient?: LinksClient;
   trustScoreThreshold?: number;
+  r2Bucket?: R2Bucket;
   now?: () => number;
   allowMockMode?: boolean;
   resolveCredentials?: (job: ChannelDispatchJob) => Promise<Record<string, unknown> | null>;
@@ -586,6 +587,8 @@ export async function processDispatchBatch(
       text: dispatchText,
       linkUrl: dispatchLinkUrl,
       mediaUrls: job.payload.mediaUrls,
+      mediaAsset: job.payload.mediaAsset,
+      r2Bucket: deps.r2Bucket,
       threadChunks: dispatchThreadChunks,
       credentials,
       allowMock: deps.allowMockMode,
@@ -764,6 +767,7 @@ export async function handleQueueBatch(
   return processDispatchBatch(batch.messages, {
     db,
     linksClient,
+    r2Bucket: env.REELS_R2_BUCKET,
     trustScoreThreshold:
       parsedThreshold !== undefined && !Number.isNaN(parsedThreshold) ? parsedThreshold : undefined,
     onChannelAuthFailure: async (job) => {
